@@ -459,3 +459,23 @@ def conflicting_sources(meters: Mapping, mappings: Mapping) -> set[str]:
             by_id.setdefault(sid, []).append(eid)
     counts = Counter(eid for ids in by_id.values() for eid in ids)
     return {sid for sid, ids in by_id.items() if any(counts[eid] > 1 for eid in ids)}
+
+
+def check_idle_bindings(config: Mapping, sources: Mapping, profile: Mapping) -> None:
+    """Never let an inactivity monitor stand in for a failed heat or electricity meter."""
+    mappings = profile.get("sources", {})
+    meters = source_meters(sources, mappings)
+    used = {entity for ids in meters.values() for entity in ids}
+    for sid, spec in config.items():
+        cfg = sources.get(sid)
+        if meters.get(sid) or mappings.get(sid, {}).get("delivered_power_entity"):
+            raise ValueError("An idle monitor requires an unmetered source")
+        if "radiators" in spec:
+            if not isinstance(cfg, DynamicFixedConfig):
+                raise ValueError("Radiator evidence requires a fixed electric source")
+            if any(r["energy_entity"] in used for r in spec["radiators"]):
+                raise ValueError("Radiator energy is already assigned to a metered source")
+        elif not isinstance(cfg, StaticSourceConfig):
+            raise ValueError("Temperature evidence requires a fuel source")
+        elif cfg.activity.entity and cfg.activity.entity not in spec["activity_entities"]:
+            raise ValueError("Include the source activity entity in the monitor")

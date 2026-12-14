@@ -53,7 +53,8 @@
           "ua_seed_w_per_c": "Starting heat-loss coefficient (UA)",
           "ua_learning": "Learn UA from measured heating history",
           "backfill_days": "Backfill history (days)",
-          "shadow_model": "Thermal shadow model (optional settings)"
+          "shadow_model": "Thermal shadow model (optional settings)",
+          "idle_evidence": "Idle heat sources (optional evidence)"
         },
         "data_description": {
           "demand_entity": "A sensor that already reports how much heat the house needs (kW or kWh/day).",
@@ -61,14 +62,16 @@
           "base_temp": "The outdoor temperature above which the house needs no heating (its 'balance point'). Demand is modelled as UA \u00d7 max(0, base_temp \u2212 outdoor_temp).",
           "ua_seed_w_per_c": "House heat-loss coefficient. 140 W/\u00b0C reproduces the legacy heating-demand constant; it will be refined automatically when learning is on.",
           "ua_learning": "When on, the seed UA above is continuously refined from measured delivered heat vs. outdoor temperature, so the model improves over time instead of staying fixed at the seed.",
-          "backfill_days": "How many days of history to replay on first start to warm up the UA learner immediately, instead of waiting for that many days of live data."
+          "backfill_days": "How many days of history to replay on first start to warm up the UA learner immediately, instead of waiting for that many days of live data.",
+          "idle_evidence": "Map unmetered source IDs to temperature and activity sensors or radiator telemetry. See the demand model guide. Leave empty to disable."
         }
       }
     },
     "error": {
       "buy_price_not_numeric": "That sensor's state isn't a plain number (EUR/kWh). Point this at a live buy-price sensor.",
       "invalid_price_format": "That sensor doesn't expose a recognised price forecast (no today/tomorrow price list found in its attributes).",
-      "invalid_shadow_config": "Invalid shadow configuration. Check sensor mappings and numeric limits in the demand-model documentation."
+      "invalid_shadow_config": "Invalid shadow configuration. Check sensor mappings and numeric limits in the demand-model documentation.",
+      "invalid_idle_evidence": "Check source IDs, sensor assignments and thresholds. Only unmetered fuel and fixed electric sources support idle monitoring."
     },
     "abort": {
       "already_configured": "This buy-price sensor is already configured.",
@@ -310,6 +313,32 @@
         "source": {
           "name": "Source",
           "description": "Title or subentry ID of the static (wood) source to log against. Defaults to the first configured static source."
+        }
+      }
+    },
+    "recover_days": {
+      "name": "Recover rejected heating days",
+      "description": "Preview learning from completed days using hourly statistics. Only an administrator can apply the full selection with a matching preview token.",
+      "fields": {
+        "entry_id": {
+          "name": "Hub",
+          "description": "The Live Heating Costs config entry to update."
+        },
+        "dates": {
+          "name": "Dates",
+          "description": "Local dates in YYYY-MM-DD format, one per item."
+        },
+        "confirmed_idle_sources": {
+          "name": "Confirmed idle electric sources",
+          "description": "Only list monitored electric source IDs you know were unused on every selected date. This confirmation never applies to future days."
+        },
+        "apply": {
+          "name": "Apply",
+          "description": "Save the selected days to the heat-loss learner after previewing."
+        },
+        "preview_token": {
+          "name": "Preview token",
+          "description": "Use the token returned by the preview for this exact selection."
         }
       }
     }

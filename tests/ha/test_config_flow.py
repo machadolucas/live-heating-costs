@@ -24,6 +24,19 @@ BUY = "sensor.buy_price"
 OUTDOOR = "sensor.outdoor_temp"
 
 
+@pytest.fixture(autouse=True)
+async def _finish_flow_reloads(hass: HomeAssistant):
+    """Let the asynchronous entry update listener finish before HA shuts down.
+
+    A successful flow returns before the reload. Stopping HA halfway through
+    setup can otherwise leave the new coordinator's sampling timer behind.
+    """
+    yield
+    await hass.async_block_till_done()
+    for co in hass.data.get(f"{DOMAIN}_coordinators", ()):
+        assert co is co.config_entry.runtime_data
+
+
 def _hub_user_fields(**overrides) -> dict:
     data = {
         "name": "Heating Costs",

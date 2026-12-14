@@ -26,6 +26,7 @@ from _live_heating_costs_unit.ua_learner import (
     make_row,
     note_prediction,
     predict_daily_kwh,
+    recover_rejected,
 )
 
 SEED = 0.10
@@ -381,3 +382,23 @@ def test_restore_last_good_day_and_exclude_duplicate_and_incomplete_errors():
     assert restored.last_quality_date == good.date
     assert restored.rows[-1].quality_reasons == ("incomplete_heat",)
     assert restored.rows[-1].incomplete_sources == ("Heater",)
+
+
+def test_recovery_requires_retained_rejected_days_after_latest_acceptance():
+    row = _noise_free_row(5, 120, backfilled=True)
+    state = UaState(seed=SEED, rows=(make_row(_iso_date(5), 120, 0, 0, 0),))
+    for selection in (
+        [row, row],
+        [_noise_free_row(6, 120, backfilled=True)],
+        [_noise_free_row(5, 120)],
+        list(state.rows),
+    ):
+        with pytest.raises(ValueError):
+            recover_rejected(state, selection)
+    updated = recover_rejected(state, [row])
+    assert updated.sample_count == 1
+    with pytest.raises(ValueError):
+        recover_rejected(updated, [row])
+    newer = ingest(state, _noise_free_row(6, 120))
+    with pytest.raises(ValueError):
+        recover_rejected(newer, [row])

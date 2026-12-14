@@ -141,16 +141,20 @@ is a proper time integral of `max(base_temp − outdoor_temp, 0)` and `UA`
   (`unobserved_heat_sources_today`), and the most recent day's
   `quality_reasons` and `incomplete_sources` in `last_row`. Days recorded by
   older versions may lack rejection details.
+- **Idle heat sources** can count as zero on days with reliable evidence
+  of non-use. Configure this per unmetered source in the hub. The heat-loss
+  sensor shows today's checks and the previous day's evidence. An administrator
+  can preview and recover selected rejected days from hourly history.
+  See [setup, safeguards and recovery](docs/demand-model.md#idle-heat-sources).
 - **Backfill**: on first setup (only once — a reload never double-imports),
   up to `backfill_days` (default 60) of recorder history for metered sources
   is replayed through the same learner, so the model doesn't start cold.
 - Only new live days that pass the quality checks update the rolling mean
   absolute error in kWh. A partial heat total would distort the comparison.
-- **Wood keeps the learner honest**: a wood stove has no recorder-visible
-  energy counter, so its delivered heat only reaches the day accumulator (and
-  therefore the UA learner) via its activity-detection entity (duration or
-  event mode) or the `log_wood` service. Skip logging wood and every burn
-  night looks like the house needed less heat than it did.
+- **Fuel use** can be recorded through a delivered-heat meter, the source's
+  activity entity or `log_wood`. When idle monitoring is configured for a fuel
+  source, a burn excludes that day and the following cooling day from learning.
+  An idle check never estimates how much heat a burn supplied.
 
 ## Forecast
 

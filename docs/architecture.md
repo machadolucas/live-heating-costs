@@ -104,7 +104,10 @@ requests coalesced, prices read after the weather await):
 | `cost_engine.py` | `SourceSnapshot`, `electric_cost`, `wood_cost_eur_per_kwh`, `rank`, `merit_order`, `Allocation` | no |
 | `models.py` | Subentry `data` → `StaticSourceConfig` / `DynamicFixedConfig` / `CurveSourceConfig` | no |
 | `coordinator.py` | Sampling tick, day accumulator, snapshot build, debounced recompute, forecast rebuild, daily capture | yes |
-| `history.py` | One-shot recorder-statistics backfill of the UA learner | yes |
+| `history.py` | First-run recorder backfill and read-only hourly reconstruction | yes |
+| `idle.py`, `idle_history.py` | Daily coverage, thermal activity and historical inactivity checks | no |
+| `idle_monitor.py` | Reads HA states and latches activity edges between samples | yes |
+| `recovery.py` | Administrator preview and atomic recovery of selected rejected UA outcomes | yes |
 | `persistence.py` | `RuntimeStore` — `Store`-backed load/schedule-save/save-now | yes |
 | `config_flow.py` | Hub flow (+ reconfigure) and the source subentry wizard (static/dynamic_fixed/curve) | yes |
 | `entity.py` | `LiveHeatingCostsEntity` (one device per source subentry) / `LiveHeatingCostsHubEntity` (hub device) | yes |
@@ -157,7 +160,8 @@ requests coalesced, prices read after the weather await):
   `ua` (`UaState.to_dict()` — seed, learned, sample_count, rolling_mae_kwh,
   last_predicted_kwh, last_quality_date, rows), `day_accum` (`DayAccum.to_dict()` — date,
   degree_hours, delivered/electricity/wood kWh, per-source kWh, last-seen
-  energy counters, `last_tick_utc`, `temp_covered_s`, `heat_covered_s`), `wood_log` (capped
+  energy counters, `last_tick_utc`, `temp_covered_s`, `heat_covered_s`, `idle_evidence`),
+  `last_recovery` (summary and previous learner state), `wood_log` (capped
   to the last 500 entries), `fuel_price_overrides`, `last_event_ts`
   (per-source, for event-mode debounce), and `backfill_done`. Significant
   events save within 10 s (`SAVE_DELAY_S`); the 60 s sampling tick within

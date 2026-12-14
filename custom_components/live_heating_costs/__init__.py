@@ -17,7 +17,7 @@ from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
 
-from . import history
+from . import history, recovery
 from .const import ATTR_ENERGY_KWH, ATTR_SOURCE, ATTR_UNITS, DOMAIN, PLATFORMS, SERVICE_LOG_WOOD
 from .coordinator import LiveHeatingCostsConfigEntry, LiveHeatingCostsCoordinator
 from .models import StaticSourceConfig
@@ -233,6 +233,7 @@ async def async_setup_entry(hass: HomeAssistant, entry: LiveHeatingCostsConfigEn
 
     await _async_register_frontend(hass)
 
+    recovery.register(hass)
     if not hass.services.has_service(DOMAIN, SERVICE_LOG_WOOD):
 
         async def _handle_log_wood(call: ServiceCall) -> None:

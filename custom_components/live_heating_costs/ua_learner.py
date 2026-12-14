@@ -64,6 +64,7 @@ class DailyRow:
     wood_estimated: bool = False
     quality_reasons: tuple[str, ...] = ()
     incomplete_sources: tuple[str, ...] = ()
+    idle_evidence: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         """JSON-safe representation."""
@@ -78,6 +79,7 @@ class DailyRow:
             "wood_estimated": self.wood_estimated,
             "quality_reasons": list(self.quality_reasons),
             "incomplete_sources": list(self.incomplete_sources),
+            "idle_evidence": list(self.idle_evidence),
         }
 
     @classmethod
@@ -93,6 +95,7 @@ class DailyRow:
             wood_estimated=d.get("wood_estimated", False),
             quality_reasons=tuple(d.get("quality_reasons", ())),
             incomplete_sources=tuple(d.get("incomplete_sources", ())),
+            idle_evidence=tuple(d.get("idle_evidence", ())),
         )
 
 
@@ -152,6 +155,7 @@ def make_row(
     wood_estimated: bool = False,
     coverage: float = 1.0,
     incomplete_sources: tuple[str, ...] = (),
+    idle_evidence: tuple[str, ...] = (),
 ) -> DailyRow:
     """Build a :class:`DailyRow`, applying the quality gate from ``const``.
 
@@ -183,6 +187,7 @@ def make_row(
         quality=not reasons,
         quality_reasons=tuple(reasons),
         incomplete_sources=incomplete_sources,
+        idle_evidence=idle_evidence,
         backfilled=backfilled,
         wood_estimated=wood_estimated,
     )
@@ -269,3 +274,32 @@ def predict_daily_kwh(state: UaState, degree_hours: float) -> float:
 def note_prediction(state: UaState, predicted_kwh: float) -> UaState:
     """Stash a prediction so the next :func:`ingest` can score it for MAE."""
     return replace(state, last_predicted_kwh=predicted_kwh)
+
+
+def recover_rejected(state: UaState, rows: list[DailyRow]) -> UaState:
+    """Replace only previously rejected outcomes, in chronological order.
+
+    EWMA is order-dependent. A correction at or before the last learned day
+    would require rebuilding from an older checkpoint. Never reset the seed,
+    historical count, predictions or held-out accuracy to force it through.
+    """
+    dates = {row.date for row in rows}
+    previous = {row.date: row for row in state.rows if row.date in dates}
+    if len(dates) != len(rows) or dates != previous.keys():
+        raise ValueError("Recovery requires unique, retained days")
+    if any(
+        not row.quality
+        or not row.backfilled
+        or previous[row.date].quality
+        or row.date <= (state.last_quality_date or "")
+        or previous[row.date].wood_kwh
+        or previous[row.date].wood_estimated
+        or row.wood_kwh
+        or row.wood_estimated
+        for row in rows
+    ):
+        raise ValueError("Only newer, previously rejected days without fuel may be recovered")
+    updated = replace(state, rows=tuple(row for row in state.rows if row.date not in dates))
+    for row in sorted(rows, key=lambda row: row.date):
+        updated = ingest(updated, row)
+    return updated

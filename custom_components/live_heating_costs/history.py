@@ -129,7 +129,9 @@ async def async_backfill(hass: HomeAssistant, coordinator) -> int:
         return 0
 
     shadow_config = getattr(getattr(coordinator, "shadow", None), "config", {})
-    if shadow_config:
+    if getattr(coordinator, "invalid_idle_config", False):
+        return 0
+    if shadow_config or getattr(getattr(coordinator, "idle_monitor", None), "config", {}):
         return await _async_backfill_strict(hass, coordinator, shadow_config)
 
     metered_sources: dict[str, CurveSourceConfig | DynamicFixedConfig] = {
@@ -263,6 +265,36 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
     floor-meter mappings. Missing intervals or unquantified fuel/radiators keep
     rows visible but ineligible; this history never certifies shadow readiness.
     """
+    today = dt_util.now().date()
+    start = dt_util.as_utc(
+        dt_util.start_of_local_day(today - timedelta(days=min(coordinator._backfill_days, 90)))
+    )
+    end = dt_util.as_utc(dt_util.start_of_local_day(today))
+    rows = await async_strict_rows(hass, coordinator, shadow_config, start, end)
+    if rows is None:
+        return 0
+    state = coordinator.ua_state
+    for row in rows:
+        state = ua_learner.ingest(state, row)
+    coordinator.ua_state = state
+    coordinator.backfill_done = True
+    coordinator.store.schedule_save(coordinator.store_snapshot(), SAVE_DELAY_S)
+    return len(rows)
+
+
+async def async_strict_rows(
+    hass: HomeAssistant,
+    coordinator,
+    shadow_config: dict,
+    start: datetime,
+    end: datetime,
+    evidence: dict[str, dict[str, str]] | None = None,
+) -> list[ua_learner.DailyRow] | None:
+    """Read candidate rows without writing to the learner or its first-run marker.
+
+    Explicit recovery supplies evidence only for independently verified idle
+    sources and requires every temperature hour as well as every meter hour.
+    """
     mappings = shadow_config.get("sources", {})
     source_meters = models.source_meters(coordinator.sources, mappings)
     for sid in coordinator.sources:
@@ -272,15 +304,9 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
     ids = set(all_meters)
     if len(all_meters) != len(ids):
         _LOGGER.info("Strict recorder backfill refused duplicate source meter assignments")
-        return 0
+        return None
     if not ids:
-        return 0
-    end = dt_util.as_utc(dt_util.start_of_local_day(dt_util.now().date()))
-    start = dt_util.as_utc(
-        dt_util.start_of_local_day(
-            dt_util.as_local(end).date() - timedelta(days=min(coordinator._backfill_days, 90))
-        )
-    )
+        return None
     try:
         instance = get_instance(hass)
         temp_stats = await instance.async_add_executor_job(
@@ -298,9 +324,37 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
         )
     except Exception as err:  # noqa: BLE001 - recorder is best-effort
         _LOGGER.info("Strict recorder backfill unavailable: %s", err)
-        return 0
+        return None
+    return await instance.async_add_executor_job(
+        _strict_rows,
+        start,
+        end,
+        coordinator.sources,
+        mappings,
+        source_meters,
+        coordinator._outdoor_temp_entity,
+        coordinator._base_temp,
+        temp_stats,
+        energy_stats,
+        evidence,
+    )
+
+
+def _strict_rows(
+    start,
+    end,
+    sources,
+    mappings,
+    source_meters,
+    outdoor_entity,
+    base_temp,
+    temp_stats,
+    energy_stats,
+    evidence,
+):
+    """Build rows off the event loop, using real local-day hour counts."""
     temperatures = {}
-    for row in temp_stats.get(coordinator._outdoor_temp_entity, []):
+    for row in temp_stats.get(outdoor_entity, []):
         at, mean = _row_start(row["start"]), row.get("mean")
         if (
             mean is not None
@@ -315,7 +369,8 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
             for row in energy_stats.get(eid, [])
             if start <= _row_start(row["start"]) < end
         }
-        for eid in ids
+        for meters in source_meters.values()
+        for eid in meters
     }
     # No synthesised historical temperatures or energy: only observed hours.
     degree_hours, electricity, delivered = (
@@ -326,12 +381,12 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
     temp_hours, covered = defaultdict(set), defaultdict(lambda: defaultdict(set))
     for at, temp in sorted(temperatures.items()):
         day = _day_key(at)
-        degree_hours[day] += max(coordinator._base_temp - temp, 0)
+        degree_hours[day] += max(base_temp - temp, 0)
         temp_hours[day].add(at)
     for sid, meters in source_meters.items():
         if not meters:
             continue
-        cfg = coordinator.sources[sid]
+        cfg = sources[sid]
         maximum = mappings.get(sid, {}).get("max_electric_kw", 20)
         hours = set.intersection(*(set(changes[eid]) for eid in meters))
         for at in sorted(hours):
@@ -357,17 +412,20 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
             electricity[day] += change
             delivered[day] += change * cop
             covered[sid][day].add(at)
-    state, ingested = coordinator.ua_state, 0
+    rows = []
     for day in sorted(degree_hours):
         if len(temp_hours[day]) < BACKFILL_MIN_TEMP_HOURS:
             continue
         length = local_day_length_s(day)
+        proof = evidence.get(day, {}) if evidence is not None else {}
+        if evidence is not None and (day not in evidence or len(temp_hours[day]) * 3600 != length):
+            continue
         # A missing energy hour is an unknown heat subtotal, never a full day.
         incomplete = tuple(
             cfg.name
-            for sid, cfg in coordinator.sources.items()
-            if not source_meters[sid]
-            or len(covered[sid][day]) * 3600 != length
+            for sid, cfg in sources.items()
+            if (not source_meters[sid] and sid not in proof)
+            or (source_meters[sid] and len(covered[sid][day]) * 3600 != length)
             or mappings.get(sid, {}).get("delivered_power_entity")
         )
         coverage = min(1.0, len(temp_hours[day]) * 3600 / length)
@@ -380,10 +438,9 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
             backfilled=True,
             coverage=coverage,
             incomplete_sources=incomplete,
+            idle_evidence=tuple(
+                f"{sources[sid].name}: {reason}" for sid, reason in sorted(proof.items())
+            ),
         )
-        state = ua_learner.ingest(state, row)
-        ingested += 1
-    coordinator.ua_state = state
-    coordinator.backfill_done = True
-    coordinator.store.schedule_save(coordinator.store_snapshot(), SAVE_DELAY_S)
-    return ingested
+        rows.append(row)
+    return rows

@@ -411,6 +411,7 @@ class UaCoefficientSensor(LiveHeatingCostsHubEntity, SensorEntity):
     def extra_state_attributes(self) -> dict:
         state = self.coordinator.ua_state
         rows = state.rows
+        idle = self.coordinator.idle_reasons(self.coordinator.day_accum, dt_util.utcnow())
         return {
             "seed_w_per_c": round(state.seed * 1000, 1),
             "learned_w_per_c": round(state.learned * 1000, 1)
@@ -418,10 +419,21 @@ class UaCoefficientSensor(LiveHeatingCostsHubEntity, SensorEntity):
             else None,
             "sample_count": state.sample_count,
             "last_quality_date": state.last_quality_date,
+            "idle_evidence_today": {
+                self.coordinator.sources[sid].name: issues or ["idle_so_far"]
+                for sid, issues in idle.items()
+            },
+            "invalid_idle_config": self.coordinator.invalid_idle_config,
+            "last_recovery": self.coordinator.last_recovery.get("summary"),
             "unobserved_heat_sources_today": [
                 cfg.name
                 for sid, cfg in self.coordinator.sources.items()
-                if (self.coordinator.shadow.config or self.coordinator.shadow.meters.get(sid))
+                if (
+                    self.coordinator.shadow.config
+                    or idle
+                    or self.coordinator.shadow.meters.get(sid)
+                )
+                and idle.get(sid) != []
                 and not self.coordinator.day_accum.heat_covered_s.get(sid)
             ],
             "rolling_mae_kwh": (

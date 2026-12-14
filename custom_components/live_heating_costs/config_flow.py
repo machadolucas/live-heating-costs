@@ -28,7 +28,7 @@ from homeassistant.const import STATE_UNAVAILABLE, STATE_UNKNOWN
 from homeassistant.core import HomeAssistant, callback
 from homeassistant.helpers import selector
 
-from . import curves, models, price_source
+from . import curves, idle, models, price_source
 from .const import (
     ACTIVITY_MODE_NONE,
     ACTIVITY_MODES,
@@ -55,6 +55,7 @@ from .const import (
     CONF_EVENT_DEBOUNCE_HOURS,
     CONF_FORECAST_PRICE_ENTITY,
     CONF_FUEL_UNIT,
+    CONF_IDLE_EVIDENCE,
     CONF_MAX_COP,
     CONF_MIN_COP,
     CONF_NAME,
@@ -254,6 +255,10 @@ def _demand_schema(mode: str, defaults: dict) -> vol.Schema:
                 CONF_SHADOW, description={"suggested_value": defaults.get(CONF_SHADOW, {})}
             ): selector.ObjectSelector(),
             vol.Optional(
+                CONF_IDLE_EVIDENCE,
+                description={"suggested_value": defaults.get(CONF_IDLE_EVIDENCE, {})},
+            ): selector.ObjectSelector(),
+            vol.Optional(
                 CONF_BACKFILL_DAYS,
                 default=defaults.get(CONF_BACKFILL_DAYS, DEFAULT_BACKFILL_DAYS),
             ): selector.NumberSelector(
@@ -317,6 +322,25 @@ class LiveHeatingCostsConfigFlow(ConfigFlow, domain=DOMAIN):
                     data_schema=_demand_schema(mode, data),
                     errors={CONF_SHADOW: "invalid_shadow_config"},
                 )
+            if CONF_IDLE_EVIDENCE in data:
+                try:
+                    spec = idle.validate_config(data[CONF_IDLE_EVIDENCE])
+                    if spec:
+                        if self.source != SOURCE_RECONFIGURE:
+                            raise ValueError("Configure sources first")
+                        sources = {
+                            sid: models.source_from_subentry(sub.data)
+                            for sid, sub in self._get_reconfigure_entry().subentries.items()
+                            if sub.subentry_type == SUBENTRY_TYPE_SOURCE
+                        }
+                        models.check_idle_bindings(spec, sources, data.get(CONF_SHADOW, {}))
+                    data[CONF_IDLE_EVIDENCE] = spec
+                except (KeyError, ValueError, TypeError):
+                    return self.async_show_form(
+                        step_id="demand",
+                        data_schema=_demand_schema(mode, data),
+                        errors={CONF_IDLE_EVIDENCE: "invalid_idle_evidence"},
+                    )
             if self.source == SOURCE_RECONFIGURE:
                 entry = self._get_reconfigure_entry()
                 title = data.get(CONF_NAME, entry.title)

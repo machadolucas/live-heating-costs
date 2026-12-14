@@ -299,6 +299,119 @@ Review a candidate before entering parameters into a new shadow profile. Changin
 the profile fingerprint starts validation for that candidate; the offline report
 is never silently substituted for prospective evidence.
 
+## Idle heat sources
+
+An unmetered heater can block daily heat-loss learning even when it stays
+off. In the hub's **Reconfigure** flow, open the demand step and fill
+**Idle heat sources**. Use the source subentry IDs in the hub diagnostics
+under `sources`. Keep the existing `shadow_model` settings intact. The new
+field is separate and leaves the shadow calibration history in place.
+
+Example with one unmetered fuel source and one fixed electric source.
+Replace the keys and entities with your own. For a group of heaters,
+include one object per unit. Leave the field empty to disable these checks.
+
+```json
+{
+  "fuel_source_id": {
+    "temperature_entity": "sensor.stove_temperature",
+    "max_temp_c": 32,
+    "max_rise_c": 4,
+    "activity_entities": [
+      "switch.stove_fan",
+      "sensor.stove_minutes_remaining",
+      "tag.stove"
+    ]
+  },
+  "electric_source_id": {
+    "radiators": [
+      {
+        "power_entity": "sensor.heater_power",
+        "usage_entity": "sensor.heater_usage_percent",
+        "energy_entity": "sensor.heater_total_energy",
+        "relay_entity": "binary_sensor.heater_relay",
+        "room_entity": "sensor.heater_room_temperature",
+        "target_entity": "sensor.heater_target_temperature",
+        "heartbeat_entity": "sensor.heater_clock"
+      }
+    ]
+  }
+}
+```
+
+Choose the temperature limits from known idle and heating periods. Use
+a dedicated sensor for each fuel source. Include its configured activity
+entity. Use switches or binary sensors that turn on during use, numeric
+sensors that become positive, or tags with a timestamp for their last scan.
+Include only signals that are available consistently.
+
+- Fuel checks require fresh temperatures (within 15 minutes). A reading at
+  the temperature limit, a rise greater than the configured change within
+  an hour, an activity signal or a recorded burn excludes the day. A new
+  heat event also excludes the following local day to allow for cooling.
+- Electric checks require the relay off, zero power and usage, a steady
+  cumulative energy counter and room temperature more than 1 °C above the
+  target. A device clock must report and advance within three minutes.
+  ISO date-time strings and local `DD.MM.YYYY HH:MM` clocks are supported.
+  A device the hub cannot observe may still add heat. Pause learning
+  before using any heaters outside the monitored group.
+- Every monitored source needs valid samples covering 90% of the actual
+  local day, including short and long daylight-saving days. A gap longer
+  than 15 minutes blocks learning. A partial installation day will usually
+  be skipped. Brief on events are recorded between minute samples.
+  Metered sources keep their normal coverage requirements.
+- The heat-loss sensor shows `idle_evidence_today` and `last_row.idle_evidence`.
+  Check `invalid_idle_config` after moving or removing a source. The hub's
+  diagnostics include the retained daily outcomes under `ua_state.rows`.
+  These checks only affect daily UA. They provide no five-minute shadow
+  validation samples and never change heater controls.
+
+### Recover selected days
+
+An administrator can run `live_heating_costs.recover_days` in Developer
+Tools → Actions. Select completed local dates still in the 120-row history,
+after the most recent learned date. Review older dates first because
+learning depends on chronological order. Make a backup before applying.
+
+```yaml
+action: live_heating_costs.recover_days
+data:
+  entry_id: replace_with_hub_entry_id
+  dates:
+    - "2026-01-08"
+    - "2026-01-09"
+  confirmed_idle_sources:
+    - electric_source_id
+  apply: false
+```
+
+Use `confirmed_idle_sources` only for monitored electric sources you know
+were off throughout **every selected date**. Historical switch events may
+have expired. Electric recovery therefore needs explicit confirmation,
+even where there are zero power readings. A conflicting energy increment,
+power reading, usage ratio or room/target comparison still blocks recovery.
+The confirmation has no effect on future days.
+
+Fuel sources require complete hourly temperature minima and maxima, plus
+complete zero readings for any numeric activity sensors. The checks use
+hourly ranges and adjacent extrema to screen for rises. Old switch, binary
+sensor and tag edges cannot be reconstructed from hourly statistics alone.
+Review known burns, sensor outages and residual heat before selecting dates.
+Existing logged fuel use and failed live idle checks remain vetoes.
+
+The action also checks every outdoor temperature hour and each independent
+electricity meter hour, using the configured physical limits and heat-pump
+curves. Missing or invalid inputs reject the selection. If the preview
+reports rejected dates, review the reasons and preview a smaller set.
+
+Check the returned dates, sample count and coefficient. To save, use the
+same inputs with `apply: true` and the returned `preview_token`. The action
+rechecks history and saves only when the entire selection passes. It uses
+the historical learning rate of 0.05, preserves live prediction errors, and
+stores the previous learner state with the latest recovery audit. Repeating
+an accepted selection leaves the count unchanged. Recorder history is read
+only. A configuration backup remains the full rollback path.
+
 ## Readiness and activation
 
 Readiness requires explicit checks for indoor offsets, envelope/capacities,

@@ -61,6 +61,7 @@ DEMAND_UNITS = [DEMAND_UNIT_KW, DEMAND_UNIT_KWH_PER_DAY]
 CONF_BASE_TEMP = "base_temp"
 CONF_UA_SEED_W_PER_C = "ua_seed_w_per_c"  # W/°C in config; engine works in kW/°C
 CONF_UA_LEARNING = "ua_learning"
+CONF_IDLE_EVIDENCE = "idle_evidence"
 CONF_BACKFILL_DAYS = "backfill_days"
 
 DEFAULT_BASE_TEMP = 17.0

@@ -19,3 +19,27 @@ log_wood:
       example: "Wood stove"
       selector:
         text:
+
+recover_days:
+  fields:
+    entry_id:
+      required: true
+      selector:
+        config_entry:
+          integration: live_heating_costs
+    dates:
+      required: true
+      selector:
+        text:
+          multiple: true
+    confirmed_idle_sources:
+      selector:
+        text:
+          multiple: true
+    apply:
+      default: false
+      selector:
+        boolean:
+    preview_token:
+      selector:
+        text:

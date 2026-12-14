@@ -17,6 +17,7 @@ import logging
 import math
 from collections import deque
 from collections.abc import Callable, Sequence
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import date, datetime, timedelta
 
@@ -40,7 +41,7 @@ from homeassistant.helpers.update_coordinator import DataUpdateCoordinator
 from homeassistant.util import dt as dt_util
 from homeassistant.util.unit_conversion import EnergyConverter, PowerConverter
 
-from . import blend, demand, history, models, price_source, temp_source, ua_learner
+from . import blend, demand, history, idle, models, price_source, temp_source, ua_learner
 from . import forecast as forecast_mod
 from .blend import Sample
 from .const import (
@@ -54,6 +55,7 @@ from .const import (
     CONF_DEMAND_MODE,
     CONF_DEMAND_UNIT,
     CONF_FORECAST_PRICE_ENTITY,
+    CONF_IDLE_EVIDENCE,
     CONF_OUTDOOR_TEMP_ENTITY,
     CONF_UA_LEARNING,
     CONF_UA_SEED_W_PER_C,
@@ -86,6 +88,7 @@ from .const import (
 )
 from .cost_engine import Allocation, SourceSnapshot, electric_cost, merit_order, rank
 from .forecast import SourceSlotCost, TempPoint
+from .idle_monitor import IdleMonitor
 from .models import (
     ConfigError,
     CurveSourceConfig,
@@ -189,6 +192,7 @@ class DayAccum:
     last_tick_utc: datetime | None = None
     temp_covered_s: float = 0.0
     heat_covered_s: dict[str, float] = field(default_factory=dict)
+    idle_evidence: dict = field(default_factory=dict)
 
     def coverage(self) -> float:
         """Fraction (0-1) of this local day with a known outdoor temperature."""
@@ -212,6 +216,7 @@ class DayAccum:
             "last_tick_utc": self.last_tick_utc.isoformat() if self.last_tick_utc else None,
             "temp_covered_s": self.temp_covered_s,
             "heat_covered_s": dict(self.heat_covered_s),
+            "idle_evidence": deepcopy(self.idle_evidence),
         }
 
     @classmethod
@@ -235,6 +240,7 @@ class DayAccum:
             last_tick_utc=last_tick,
             temp_covered_s=float(d.get("temp_covered_s", 0.0)),
             heat_covered_s=dict(d.get("heat_covered_s", {})),
+            idle_evidence=deepcopy(d.get("idle_evidence", {})),
         )
 
 
@@ -295,6 +301,21 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         self.sources: dict[str, SourceConfig] = {}
         self._parse_sources()
         self.shadow = ShadowModel(self)
+        self.recovery_lock = asyncio.Lock()
+        self.last_recovery: dict = {}
+        self.invalid_idle_config = False
+        try:
+            spec = idle.validate_config(data.get(CONF_IDLE_EVIDENCE, {}))
+            if spec:
+                models.check_idle_bindings(spec, self.sources, self.shadow.config)
+                if len(self.sources) != len(entry.subentries):
+                    raise ValueError("A configured source could not be parsed")
+        except (ValueError, TypeError) as err:
+            # Subentries can be edited independently of the hub.
+            _LOGGER.error("Pausing heat-loss learning until idle monitors are fixed: %s", err)
+            self.invalid_idle_config = True
+            spec = {}
+        self.idle_monitor = IdleMonitor(hass, spec)
 
         # Per-source extras the sensor platform will want (temp used, modeled
         # capacity, window energy, …) that don't belong on SourceSnapshot.
@@ -367,6 +388,7 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         if data.get("shadow"):
             # No listeners or entities can see the model during initial load.
             await self.hass.async_add_executor_job(self.shadow.restore, data["shadow"])
+        self.last_recovery = data.get("last_recovery", {})
         ua_raw = data.get("ua")
         self.ua_state = (
             replace(UaState.from_dict(ua_raw), seed=self._ua_seed_kw_per_c)
@@ -403,6 +425,7 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         return {
             "shadow": self.shadow.to_dict(),
             "ua": self.ua_state.to_dict(),
+            "last_recovery": self.last_recovery,
             "day_accum": self.day_accum.to_dict(),
             "wood_log": [dict(row) for row in self.wood_log[-500:]],
             "fuel_price_overrides": dict(self.fuel_price_overrides),
@@ -450,6 +473,12 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
             self.config_entry.async_on_unload(
                 async_track_state_change_event(
                     self.hass, sorted(watched), self._handle_state_change
+                )
+            )
+        if self.idle_monitor.watched:
+            self.config_entry.async_on_unload(
+                async_track_state_change_event(
+                    self.hass, sorted(self.idle_monitor.watched), self._handle_idle_event
                 )
             )
         if event_mode_entities:
@@ -985,7 +1014,31 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
                     entity_id,
                 )
 
-    def _maybe_roll_day(self) -> bool:
+    @callback
+    def _handle_idle_event(self, event: Event[EventStateChangedData]) -> None:
+        """Latch short heat events without republishing every cost sensor."""
+        at = event.time_fired
+        self._maybe_roll_day(dt_util.as_local(at).date())
+        if self.idle_monitor.observe_event(
+            self.day_accum.idle_evidence, event.data.get("new_state"), at
+        ):
+            self.store.schedule_save(self.store_snapshot())
+
+    def idle_reasons(self, accum: DayAccum, end: datetime | None = None) -> dict[str, list[str]]:
+        """Assess the elapsed portion for display, or the full day at midnight."""
+        if not self.idle_monitor.config:
+            return {}
+        day = date.fromisoformat(accum.date)
+        start = dt_util.as_utc(dt_util.start_of_local_day(day))
+        if end is None:
+            end = dt_util.as_utc(dt_util.start_of_local_day(day + timedelta(days=1)))
+        reasons = self.idle_monitor.reasons(accum.idle_evidence, start, end)
+        for sid, issues in reasons.items():
+            if accum.per_source_kwh.get(sid, 0) > 0:
+                issues.append("heat_logged")
+        return reasons
+
+    def _maybe_roll_day(self, today: date | None = None) -> bool:
         """Capture and reset the accumulator if its day is already over.
 
         Called on load, at the top of every sampling tick, and by the 00:05
@@ -993,7 +1046,7 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         simply didn't fire) is still captured — before any of today's samples
         can be folded into yesterday. Returns ``True`` when a day was rolled.
         """
-        today = dt_util.now().date()
+        today = today or dt_util.now().date()
         try:
             accum_date = date.fromisoformat(self.day_accum.date)
         except ValueError:
@@ -1007,6 +1060,9 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         # restored-after-outage baseline is still judged by its real age.
         self.day_accum = DayAccum(
             date=today.isoformat(),
+            idle_evidence=self.idle_monitor.next_day(
+                self.day_accum.idle_evidence, dt_util.as_utc(dt_util.start_of_local_day(today))
+            ),
             last_energy_counters=dict(self.day_accum.last_energy_counters),
             last_tick_utc=self.day_accum.last_tick_utc,
         )
@@ -1018,15 +1074,21 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         if self._demand_mode != DEMAND_MODE_INTERNAL or not self._ua_learning:
             return
         coverage = accum.coverage()
-        # A profile requires every heat input. Legacy hubs track just the
-        # configured electrical meters, starting on their first new tick.
-        required = self.sources if self.shadow.config else accum.heat_covered_s
+        # A monitor can prove a zero for its own unmetered source only.
+        # All other inputs still require their original full coverage.
+        reasons = self.idle_reasons(accum)
+        required = self.sources if self.shadow.config or reasons else accum.heat_covered_s
         minimum = UA_MIN_COVERAGE * history.local_day_length_s(accum.date)
         incomplete = tuple(
             self.sources[sid].name
             for sid in required
-            if sid in self.sources and accum.heat_covered_s.get(sid, 0) < minimum
+            if sid in self.sources
+            and (
+                bool(reasons[sid]) if sid in reasons else accum.heat_covered_s.get(sid, 0) < minimum
+            )
         )
+        if self.invalid_idle_config:
+            incomplete += ("invalid_idle_config",)
         row = ua_learner.make_row(
             date=accum.date,
             degree_hours=accum.degree_hours,
@@ -1035,6 +1097,10 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
             wood_kwh=accum.wood_kwh,
             coverage=coverage,
             incomplete_sources=incomplete,
+            idle_evidence=tuple(
+                f"{self.sources[sid].name}: {', '.join(issues) or 'confirmed_idle'}"
+                for sid, issues in reasons.items()
+            ),
         )
         # Predict *before* ingesting: scoring the model after it has already
         # learned from this very day would be an in-sample (flattering) MAE.
@@ -1046,8 +1112,9 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
     def _handle_sampling_tick(self, _now: datetime) -> None:
         now = dt_util.utcnow()
         self._warn_missing_entities()
-        self._maybe_roll_day()
+        self._maybe_roll_day(dt_util.as_local(now).date())
         accum = self.day_accum
+        self.idle_monitor.sample(accum.idle_evidence, now)
         last_tick = accum.last_tick_utc
         rebaseline = (
             last_tick is None or (now - last_tick).total_seconds() > SAMPLE_GAP_REBASELINE_S
@@ -1213,6 +1280,7 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         """Assign manual and detected burns to the correct local day, even before its first tick."""
         self._maybe_roll_day()
         accum = self.day_accum
+        self.idle_monitor.note_fuel_use(accum.idle_evidence, subentry_id)
         # A configured heat meter is the sole energy source in that case.
         if not self.shadow.has_heat_meter(subentry_id):
             accum.wood_kwh += kwh

@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.7.0 — 2026-12-14
+
+- Allow daily heat-loss learning when configured evidence shows that unmetered fuel or electric heaters stayed idle. Check temperature, activity, heartbeat, meter readings, coverage and cooling days.
+- Explain accepted and skipped days on the heat-loss sensor and in diagnostics. Preserve the day's evidence across restarts.
+- Add an administrator action to preview and recover selected rejected days from hourly statistics. Applying requires the same selection and a matching preview. Repeating an accepted selection adds no samples.
+- Keep automatic first-run backfill, shadow validation and device control separate. This release adds no thermostat or switch commands.
+
+Restart Home Assistant after upgrading. Existing installations retain their settings and history. Idle monitoring is optional. See the [demand model guide](docs/demand-model.md#idle-heat-sources).
+
 ## 0.6.0 — 2026-12-14
 
 - Keep early local price slots across market-day boundaries. Mark missing weather projections as partial and show real gaps in the chart.

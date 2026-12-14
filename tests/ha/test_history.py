@@ -23,6 +23,8 @@ def coordinator(sources, mapping):
         _ua_learning=True,
         _backfill_days=2,
         backfill_done=False,
+        idle_reasons=lambda _accum: {},
+        invalid_idle_config=False,
         _outdoor_temp_entity="sensor.outdoor",
         _base_temp=17,
         sources={sid: source_from_subentry(cfg["data"]) for sid, cfg in sources.items()},

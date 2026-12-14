@@ -66,6 +66,7 @@ async def async_get_config_entry_diagnostics(
         "sources": sources,
         "data": hub,
         "ua_state": coordinator.ua_state.to_dict(),
+        "last_recovery": coordinator.last_recovery.get("summary"),
         "day_accum": coordinator.day_accum.to_dict(),
         "source_meta": coordinator.source_meta,
         "wood_log": coordinator.wood_log[-50:],
