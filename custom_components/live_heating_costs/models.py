@@ -14,6 +14,8 @@ were not (yet) copied into ``data``.
 
 from __future__ import annotations
 
+import math
+from collections import Counter
 from collections.abc import Mapping
 from dataclasses import dataclass
 from functools import cached_property
@@ -335,7 +337,7 @@ def _curve_from_subentry(data: Mapping) -> CurveSourceConfig:
         # Negative would make "power > standby_w" true at 0 W: an idle pump
         # would count as active and drag the measured COP to nonsense.
         raise ConfigError(CONF_STANDBY_W, "standby_w must be >= 0")
-    blend_window_min = int(data.get(CONF_BLEND_WINDOW_MIN, DEFAULT_BLEND_WINDOW_MIN))
+    blend_window_min = int(float(data.get(CONF_BLEND_WINDOW_MIN, DEFAULT_BLEND_WINDOW_MIN)))
 
     raw_preset = data.get(CONF_PRESET)
     preset_key = raw_preset if raw_preset and raw_preset != PRESET_CUSTOM else None
@@ -387,6 +389,43 @@ SourceConfig = StaticSourceConfig | DynamicFixedConfig | CurveSourceConfig
 
 def source_from_subentry(data: Mapping) -> SourceConfig:
     """Build the right :data:`SourceConfig` variant from a subentry ``data`` mapping."""
+    for field in (
+        CONF_CAPACITY_KW,
+        CONF_COP,
+        CONF_PRICE_PER_UNIT,
+        CONF_ENERGY_DENSITY,
+        CONF_EFFICIENCY,
+        CONF_ACTIVE_OUTPUT_KW,
+        CONF_ENERGY_PER_EVENT_KWH,
+        CONF_EVENT_DEBOUNCE_HOURS,
+        CONF_MIN_COP,
+        CONF_MAX_COP,
+        CONF_OPERATING_LIMIT_C,
+        CONF_STANDBY_W,
+        CONF_BLEND_WINDOW_MIN,
+    ):
+        if field not in data:
+            continue
+        value = data[field]
+        if value is None and field in {
+            CONF_ENERGY_DENSITY,
+            CONF_ACTIVE_OUTPUT_KW,
+            CONF_ENERGY_PER_EVENT_KWH,
+            CONF_MIN_COP,
+            CONF_MAX_COP,
+            CONF_OPERATING_LIMIT_C,
+        }:
+            continue
+        try:
+            if isinstance(value, bool) or not math.isfinite(float(value)):
+                raise ValueError
+        except (ValueError, TypeError, OverflowError) as err:
+            raise ConfigError(field, f"{field} must be a finite number") from err
+    window = float(data.get(CONF_BLEND_WINDOW_MIN, DEFAULT_BLEND_WINDOW_MIN))
+    if not window.is_integer() or not 1 <= window <= 1440:
+        raise ConfigError(CONF_BLEND_WINDOW_MIN, "invalid sample window")
+    if float(data.get(CONF_EVENT_DEBOUNCE_HOURS, DEFAULT_EVENT_DEBOUNCE_HOURS)) < 0:
+        raise ConfigError(CONF_EVENT_DEBOUNCE_HOURS, "negative debounce")
     source_type = data.get(CONF_SOURCE_TYPE)
     if source_type == SOURCE_TYPE_STATIC:
         return _static_from_subentry(data)
@@ -395,3 +434,28 @@ def source_from_subentry(data: Mapping) -> SourceConfig:
     if source_type == SOURCE_TYPE_CURVE:
         return _curve_from_subentry(data)
     raise ConfigError(CONF_SOURCE_TYPE, f"unknown source_type: {source_type!r}")
+
+
+def source_meters(
+    sources: Mapping[str, SourceConfig], mappings: Mapping
+) -> dict[str, tuple[str, ...]]:
+    """Resolve explicit overrides and inherited electrical meters together."""
+    result = {}
+    for sid, source in sources.items():
+        if isinstance(source, StaticSourceConfig):
+            continue
+        meters = mappings.get(sid, {}).get("energy_entities")
+        result[sid] = (
+            tuple(meters) if meters else ((source.energy_entity,) if source.energy_entity else ())
+        )
+    return result
+
+
+def conflicting_sources(meters: Mapping, mappings: Mapping) -> set[str]:
+    """A shared cumulative or delivery meter cannot be attributed independently."""
+    by_id = {sid: list(ids) for sid, ids in meters.items()}
+    for sid, mapping in mappings.items():
+        if eid := mapping.get("delivered_power_entity"):
+            by_id.setdefault(sid, []).append(eid)
+    counts = Counter(eid for ids in by_id.values() for eid in ids)
+    return {sid for sid, ids in by_id.items() if any(counts[eid] > 1 for eid in ids)}

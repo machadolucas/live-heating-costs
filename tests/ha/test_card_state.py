@@ -15,6 +15,7 @@ from datetime import timedelta
 import pytest
 from conftest import async_setup_hub, curve_subentry, resistive_subentry, wood_subentry
 from homeassistant.core import HomeAssistant
+from homeassistant.helpers import entity_registry as er
 from homeassistant.util import dt as dt_util
 from pytest_homeassistant_custom_component.common import async_fire_time_changed
 
@@ -48,6 +49,7 @@ _MAIN_KEYS = {
     "blended_cost_c_per_kwh",
     "buy_price_c_per_kwh",
     "demand_entity_id",
+    "forecast_entity_id",
 }
 _EXCLUDED_KEYS = {"name", "subentry_id", "reason", "entity_id"}
 _FORECAST_KEYS = {"integration", "slots", "names", "horizon_end", "has_tomorrow"}
@@ -110,6 +112,11 @@ async def test_cheapest_source_attribute_contract(hass: HomeAssistant) -> None:
         assert row["entity_id"].startswith("sensor.")
         assert hass.states.get(row["entity_id"]) is not None
 
+    forecast_id = attrs["forecast_entity_id"]
+    assert forecast_id == er.async_get(hass).async_get_entity_id(
+        "sensor", DOMAIN, f"{entry.entry_id}_cost_forecast"
+    )
+    assert hass.states.get(forecast_id) is not None
     demand_entity_id = attrs["demand_entity_id"]
     assert demand_entity_id.startswith("sensor.")
     assert hass.states.get(demand_entity_id) is not None

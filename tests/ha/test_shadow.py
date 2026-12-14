@@ -420,3 +420,109 @@ async def test_active_model_reverts_to_legacy_when_local_requirement_disappears(
     assert co.shadow.result["active"] is False
     assert "local_requirement_unknown" in co.shadow.result["quality_reasons"]
     assert after.demand_kw == pytest.approx(3.08)
+
+
+async def test_live_metered_delivery_supersedes_proxy_and_skips_restart_gap(hass, freezer):
+    freezer.move_to(_NOW)
+    _initial_states(hass)
+    hass.states.async_set("sensor.heat", "1200", {"unit_of_measurement": "W"})
+    entry = await async_setup_hub(
+        hass,
+        [_source("Floor", "floor", "sensor.energy")],
+        **{CONF_SHADOW: _config(sources={"floor": {"delivered_power_entity": "sensor.heat"}})},
+    )
+    co = entry.runtime_data
+    co.day_accum.last_tick_utc = _NOW - timedelta(seconds=60)
+    await _sample(hass, co, freezer, seconds=0)
+    assert co.day_accum.delivered_kwh == 0
+    await _sample(hass, co, freezer, states=[("sensor.energy", 100.01, "kWh")])
+    assert co.day_accum.electricity_kwh == pytest.approx(0.01)
+    assert co.day_accum.delivered_kwh == pytest.approx(0.02)
+    assert co.day_accum.heat_covered_s["floor"] == 60
+
+
+async def test_all_branch_meters_share_one_source_limit(hass, freezer):
+    freezer.move_to(_NOW)
+    _initial_states(hass)
+    hass.states.async_set("sensor.branch", "1", {"unit_of_measurement": "kWh"})
+    mapping = {
+        "floor": {"energy_entities": ["sensor.energy", "sensor.branch"], "max_electric_kw": 2}
+    }
+    entry = await async_setup_hub(
+        hass, [_source("Floor", "floor")], **{CONF_SHADOW: _config(sources=mapping)}
+    )
+    co = entry.runtime_data
+    await _sample(hass, co, freezer, seconds=0)
+    await _sample(
+        hass, co, freezer, states=[("sensor.energy", 100.02, "kWh"), ("sensor.branch", 1.02, "kWh")]
+    )
+    row = co.shadow.result["sources"]["floor"]
+    assert row["electric_kwh"] is None
+    assert row["reasons"][0].startswith("source:")
+    assert co.day_accum.delivered_kwh == 0
+    assert co.day_accum.electricity_kwh == 0
+
+
+async def test_meter_override_conflicting_with_inherited_meter_fails_closed(hass, freezer):
+    freezer.move_to(_NOW)
+    _initial_states(hass)
+    mapping = {"floor": {"energy_entities": ["sensor.energy"]}}
+    entry = await async_setup_hub(
+        hass,
+        [_source("Floor", "floor"), _source("Panel", "panel", "sensor.energy")],
+        **{CONF_SHADOW: _config(sources=mapping)},
+    )
+    co = entry.runtime_data
+    await _sample(hass, co, freezer, seconds=0)
+    await _sample(hass, co, freezer, states=[("sensor.energy", 100.01, "kWh")])
+    assert co.shadow.conflicting_sources == {"floor", "panel"}
+    assert co.day_accum.electricity_kwh == 0
+    assert co.day_accum.delivered_kwh == 0
+    co._capture_day(co.day_accum)
+    row = co.ua_state.rows[-1]
+    assert set(row.incomplete_sources) == {"Floor", "Panel"}
+    assert "incomplete_heat" in row.quality_reasons
+
+
+async def test_first_invalid_sample_already_uses_baseline(hass, freezer):
+    co = await _active_allocation_hub(hass, freezer)
+    assert co.build_hub_data().demand_kw == 4
+    await _sample(hass, co, freezer, states=[("sensor.room_temperature", "unavailable", "°C")])
+    assert co.shadow.result["status"] == "inputs_unavailable"
+    assert co.data.demand_kw == pytest.approx(3.08)
+
+
+async def test_incremental_snapshot_reload_and_legacy_signature(hass, freezer):
+    from custom_components.live_heating_costs.shadow import ShadowModel
+
+    freezer.move_to(_NOW)
+    _initial_states(hass)
+    entry = await async_setup_hub(
+        hass, [_source("Floor", "floor", "sensor.energy")], **{CONF_SHADOW: _config()}
+    )
+    co = entry.runtime_data
+    await _sample(hass, co, freezer, seconds=0)
+    before = co.shadow.to_dict()
+    for _ in range(5):
+        await _sample(hass, co, freezer)
+    after = co.shadow.to_dict()
+    assert len(before["calibration"]["features"]) == 1
+    assert len(after["calibration"]["features"]) == 2
+    assert before["calibration"]["features"][0] is after["calibration"]["features"][0]
+    assert after["calibration"] == co.shadow.calibration.to_dict()
+    legacy = dict(after)
+    del legacy["input_signature"]
+    model = ShadowModel(co)
+    model.restore(legacy)
+    assert model.calibration.features == co.shadow.calibration.features
+    co.sources["floor"] = replace(co.sources["floor"], name="Other")
+    rename = ShadowModel(co)
+    rename.restore(after)
+    assert rename.calibration.features == model.calibration.features
+    co.sources["floor"] = replace(co.sources["floor"], energy_entity="sensor.another")
+    remapped = ShadowModel(co)
+    remapped.restore(after)
+    assert not remapped.calibration.features
+    assert await hass.config_entries.async_reload(entry.entry_id)
+    await hass.async_block_till_done()
+    assert entry.runtime_data.shadow.calibration.features == model.calibration.features

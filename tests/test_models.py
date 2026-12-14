@@ -365,3 +365,21 @@ def test_curve_source_malformed_points_raise_config_error(points):
     with pytest.raises(ConfigError) as exc_info:
         source_from_subentry(_curve_data(**{CONF_COP_POINTS: points}))
     assert exc_info.value.field == CONF_COP_POINTS
+
+
+@pytest.mark.parametrize(
+    ("field", "value"),
+    [
+        ("standby_w", float("inf")),
+        ("operating_limit_c", float("nan")),
+        ("blend_window_min", None),
+        ("blend_window_min", 0.5),
+        ("blend_window_min", 1441),
+        ("blend_window_min", True),
+        ("event_debounce_hours", -1),
+    ],
+)
+def test_bad_numeric_fields_raise_config_error(field, value):
+    with pytest.raises(ConfigError) as err:
+        source_from_subentry({**_curve_data(), field: value})
+    assert err.value.field == field

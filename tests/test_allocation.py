@@ -172,3 +172,12 @@ def test_invalid_capacity_or_local_accounting_is_rejected(source) -> None:
 def test_duplicate_source_identity_is_rejected() -> None:
     with pytest.raises(ValueError, match="duplicate"):
         allocation.allocate(1, 0, [Source("same", 1, 0, 0.1), Source("same", 1, 0, 0.2)])
+
+
+def test_slow_source_in_total_allocation_is_limited_to_committed_delivery():
+    slab = Source("slab", 5, 0, 0.01, response_minutes=60, current_kw=0.5)
+    pump = Source("pump", 4, 0, 0.02, current_kw=0)
+    result = allocation.allocate(3, 0, [slab, pump])
+    assert [r["kw"] for r in result["allocations"]] == [0.5, 2.5]
+    extra = allocation.allocate(2.5, 0, [slab, pump], additional=True)
+    assert extra["allocations"] == [{"source_id": "pump", "group": "open_house", "kw": 2.5}]

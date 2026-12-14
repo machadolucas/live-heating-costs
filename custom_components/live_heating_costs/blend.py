@@ -28,9 +28,7 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass
 from datetime import datetime
 
-from .const import MIN_WINDOW_ENERGY_KWH
-
-_ACTIVE_HVAC_ACTIONS = {"heating", "defrosting"}
+from .const import MIN_WINDOW_ENERGY_KWH, SAMPLE_GAP_REBASELINE_S
 
 
 @dataclass(frozen=True)
@@ -69,9 +67,20 @@ class WindowCop:
 
 def is_active(sample: Sample, standby_w: float) -> bool:
     """True if the pump is doing work (heating *or* defrosting)."""
-    if sample.hvac_action is not None:
-        return sample.hvac_action in _ACTIVE_HVAC_ACTIONS
-    return sample.power_w is not None and sample.power_w > standby_w
+    return sample.hvac_action == "defrosting" or is_producing_heat(sample, standby_w)
+
+
+def heating_now(action: str | None, power_w: float | None, standby_w: float) -> bool | None:
+    """Distinguish current delivery from the rolling active fraction used for COP.
+
+    An idle, cooling or defrosting action vetoes power-only inference. A pump
+    may still report heating while drawing only standby power.
+    """
+    if action is not None and action != "heating":
+        return False
+    if power_w is not None:
+        return power_w > standby_w
+    return True if action == "heating" else None
 
 
 def is_producing_heat(sample: Sample, standby_w: float) -> bool:
@@ -80,9 +89,34 @@ def is_producing_heat(sample: Sample, standby_w: float) -> bool:
     Without climate telemetry there is no way to distinguish defrosting from
     heating, so the power-only fallback is identical to :func:`is_active`.
     """
-    if sample.hvac_action is not None:
-        return sample.hvac_action == "heating"
-    return sample.power_w is not None and sample.power_w > standby_w
+    return heating_now(sample.hvac_action, sample.power_w, standby_w) is True
+
+
+def interval_cop(
+    samples: Sequence[Sample],
+    cop_at: Callable[[float], float],
+    standby_w: float,
+    operating_limit_c: float,
+    min_cop: float,
+    max_cop: float,
+) -> float | None:
+    """Delivered heat per metered kWh in the latest observed interval.
+
+    Zero means known non-heating electricity (never a cost divisor). The
+    rolling estimate already includes those losses and would count them
+    twice when applied to heating intervals alone.
+    """
+    if len(samples) < 2:
+        return None
+    a, b = samples[-2], samples[-1]
+    if not 0 < (b.ts - a.ts).total_seconds() <= SAMPLE_GAP_REBASELINE_S:
+        return None
+    producing = heating_now(a.hvac_action, a.power_w, standby_w)
+    if producing is False:
+        return 0.0
+    if producing is None or a.temp_c is None or a.temp_c < operating_limit_c:
+        return None
+    return _clamp(cop_at(a.temp_c), min_cop, max_cop)
 
 
 def window_cop(
@@ -90,6 +124,8 @@ def window_cop(
     cop_at: Callable[[float], float],
     standby_w: float,
     min_energy_kwh: float = MIN_WINDOW_ENERGY_KWH,
+    *,
+    max_power_kw: float | None = None,
 ) -> WindowCop:
     """Reconcile a modeled COP(T) curve against metered energy over a window.
 
@@ -117,22 +153,26 @@ def window_cop(
 
     for a, b in zip(ordered, ordered[1:], strict=False):
         seg_seconds = (b.ts - a.ts).total_seconds()
-        if seg_seconds > 0:
-            total_seconds += seg_seconds
-            if is_active(a, standby_w):
-                active_seconds += seg_seconds
+        if not 0 < seg_seconds <= SAMPLE_GAP_REBASELINE_S:
+            continue
+        total_seconds += seg_seconds
+        if is_active(a, standby_w):
+            active_seconds += seg_seconds
 
         if a.energy_kwh is None or b.energy_kwh is None:
             continue
         delta_e = b.energy_kwh - a.energy_kwh
-        if delta_e < 0:
+        if delta_e < 0 or (
+            max_power_kw is not None and delta_e > max_power_kw * seg_seconds / 3600 * 1.05
+        ):
             counter_reset = True
             continue
         total_delta_e += delta_e
-        if delta_e > 0 and is_producing_heat(a, standby_w):
-            if a.temp_c is None:
+        if delta_e > 0:
+            producing = heating_now(a.hvac_action, a.power_w, standby_w)
+            if producing is None or (producing and a.temp_c is None):
                 unquantified_heat = True
-            else:
+            elif producing:
                 numerator += cop_at(a.temp_c) * delta_e
 
     heating_fraction = active_seconds / total_seconds if total_seconds > 0 else 0.0

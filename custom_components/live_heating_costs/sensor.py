@@ -302,10 +302,9 @@ class CheapestSourceSensor(LiveHeatingCostsHubEntity, SensorEntity):
                     ),
                     "allocated_kw": round(allocated_kw, 3),
                     "allocated_fraction": round(allocated_fraction, 3),
-                    "active": snap.active,
-                    "heating": snap.source_type == SOURCE_TYPE_CURVE
-                    and snap.heating_fraction > 0.05,
-                    "measured_blend": snap.measured_cop is not None,
+                    "active": snap.active if snap.source_type != SOURCE_TYPE_CURVE else False,
+                    "heating": snap.active if snap.source_type == SOURCE_TYPE_CURVE else False,
+                    "measured_blend": snap.measured_cop is not None and snap.heating_fraction > 0,
                     "entity_id": _entity_id_for(hass, f"{snap.subentry_id}_heat_cost"),
                 }
             )
@@ -343,6 +342,9 @@ class CheapestSourceSensor(LiveHeatingCostsHubEntity, SensorEntity):
             ),
             "buy_price_c_per_kwh": (
                 round(data.buy_eur_per_kwh * 100, 3) if data.buy_eur_per_kwh is not None else None
+            ),
+            "forecast_entity_id": _entity_id_for(
+                hass, f"{self.coordinator.config_entry.entry_id}_cost_forecast"
             ),
             "demand_entity_id": _entity_id_for(
                 hass, f"{self.coordinator.config_entry.entry_id}_heating_demand"
@@ -415,6 +417,13 @@ class UaCoefficientSensor(LiveHeatingCostsHubEntity, SensorEntity):
             if state.learned is not None
             else None,
             "sample_count": state.sample_count,
+            "last_quality_date": state.last_quality_date,
+            "unobserved_heat_sources_today": [
+                cfg.name
+                for sid, cfg in self.coordinator.sources.items()
+                if (self.coordinator.shadow.config or self.coordinator.shadow.meters.get(sid))
+                and not self.coordinator.day_accum.heat_covered_s.get(sid)
+            ],
             "rolling_mae_kwh": (
                 round(state.rolling_mae_kwh, 3) if state.rolling_mae_kwh is not None else None
             ),

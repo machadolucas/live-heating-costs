@@ -7,8 +7,11 @@ mirrors Load Scheduler's target number.
 
 from __future__ import annotations
 
+import math
+
 from homeassistant.components.number import NumberEntity, NumberMode
 from homeassistant.core import HomeAssistant
+from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
 from .const import FUEL_UNIT_KG, FUEL_UNIT_KWH, FUEL_UNIT_M3, FUEL_UNIT_M3_LOOSE
@@ -68,6 +71,8 @@ class FuelPriceNumber(LiveHeatingCostsEntity, NumberEntity):
         return override if override is not None else self._cfg.price_per_unit_eur
 
     async def async_set_native_value(self, value: float) -> None:
+        if not math.isfinite(value) or not self.native_min_value <= value <= self.native_max_value:
+            raise ServiceValidationError("Invalid fuel price")
         self.coordinator.async_set_fuel_price_override(self._subentry_id, value)
 
 

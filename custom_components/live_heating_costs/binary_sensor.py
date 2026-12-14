@@ -6,7 +6,7 @@ from homeassistant.components.binary_sensor import BinarySensorDeviceClass, Bina
 from homeassistant.core import HomeAssistant
 from homeassistant.helpers.entity_platform import AddConfigEntryEntitiesCallback
 
-from .const import ACTIVITY_MODE_NONE, SOURCE_TYPE_CURVE
+from .const import ACTIVITY_MODE_NONE
 from .coordinator import LiveHeatingCostsConfigEntry, LiveHeatingCostsCoordinator
 from .entity import LiveHeatingCostsEntity, LiveHeatingCostsHubEntity
 from .models import CurveSourceConfig, StaticSourceConfig
@@ -56,21 +56,17 @@ class SourceHeatingBinarySensor(LiveHeatingCostsEntity, BinarySensorEntity):
         snap = self.snapshot
         if snap is None:
             return None
-        return snap.source_type == SOURCE_TYPE_CURVE and snap.heating_fraction > 0.05
-
-    def _last_sample(self):
-        dq = self.coordinator._samples.get(self._subentry_id)
-        return dq[-1] if dq else None
+        return snap.active
 
     @property
     def extra_state_attributes(self) -> dict:
         snap = self.snapshot
         if snap is None:
             return {}
-        last = self._last_sample()
+        meta = self.source_meta
         return {
-            "hvac_action": last.hvac_action if last is not None else None,
-            "power_w": last.power_w if last is not None else None,
+            "hvac_action": meta.get("hvac_action"),
+            "power_w": meta.get("power_w"),
             "heating_fraction": round(snap.heating_fraction, 3),
         }
 

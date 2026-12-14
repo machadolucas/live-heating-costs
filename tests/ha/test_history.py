@@ -53,6 +53,8 @@ def fake_recorder(monkeypatch, hass, energy, *, missing=None, spike=None):
         calls.append((ids, period, units))
         if "mean" in types:
             return {"sensor.outdoor": temperatures}
+        if period == "day":
+            return {eid: [{"start": start, "change": energy[eid]}] for eid in ids if eid in energy}
         return {eid: energy_stats.get(eid, []) for eid in ids}
 
     class Recorder:
@@ -150,3 +152,25 @@ async def test_duplicate_source_meter_cannot_teach_double_heat(hass, monkeypatch
     assert await history.async_backfill(hass, ctx) == 0
     assert not calls
     assert ctx.ua_state.sample_count == 0
+
+
+@pytest.mark.parametrize("second", [None, float("nan"), -1.0, 0.0])
+async def test_legacy_backfill_requires_every_meter_and_accepts_real_zero(
+    hass, monkeypatch, second
+):
+    ctx = coordinator(
+        {
+            "floor": resistive_subentry(energy_entity="sensor.floor"),
+            "panel": resistive_subentry(title="Panel", energy_entity="sensor.panel"),
+        },
+        {},
+    )
+    ctx.shadow.config = {}
+    values = {"sensor.floor": 12}
+    if second is not None:
+        values["sensor.panel"] = second
+    fake_recorder(monkeypatch, hass, values)
+    assert await history.async_backfill(hass, ctx) == 1
+    row = ctx.ua_state.rows[-1]
+    assert row.quality is (second == 0)
+    assert row.incomplete_sources == (() if second == 0 else ("Panel",))

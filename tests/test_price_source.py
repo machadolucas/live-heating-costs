@@ -361,3 +361,23 @@ def test_empty_today_with_tomorrow_rows_still_parses():
     t0 = datetime(2026, 7, 9, 0, 0, tzinfo=UTC)
     attrs = {"raw_today": [], "raw_tomorrow": [{"start": t0.isoformat(), "value": 0.2}]}
     assert [(s.start, s.buy) for s in ps.normalize(attrs)] == [(t0, 0.2)]
+
+
+@pytest.mark.parametrize("offset", [2, 3])
+def test_previous_market_day_covers_local_midnight_with_current_prices_preferred(offset):
+    midnight = datetime(2026, 1, 1, tzinfo=timezone(timedelta(hours=offset)))
+
+    def quote(i, buy):
+        start = midnight + timedelta(minutes=15 * i)
+        return {
+            "start": start.isoformat(),
+            "end": (start + timedelta(minutes=15)).isoformat(),
+            "buy": buy,
+        }
+
+    previous = [quote(i, 0.1) for i in range(5)]
+    attrs = {"data_yesterday": previous, "data_today": [quote(4, 0.2), quote(5, 0.25)]}
+    slots = ps.normalize(attrs)
+    assert [s.buy for s in slots] == [0.1] * 4 + [0.2, 0.25]
+    assert slots[0].start == midnight.astimezone(UTC)
+    assert len(ps.normalize({"data_yesterday": previous})) == 5

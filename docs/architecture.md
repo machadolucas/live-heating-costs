@@ -62,14 +62,14 @@ wood activity entities ──┘                    │
         bundled card (frontend/live-heating-costs-card.js)
         reads sensor attributes only — see docs/card.md
 
-Day roll / capture (_maybe_roll_day: on load, top of every sampling tick,
+Day roll / capture (_maybe_roll_day on load, before logging fuel, on every sampling tick,
 and the 00:05 local safety-net job — date-guarded, so a day is captured once
 even if HA was down across midnight):
   stale day accumulator ──► predict (out-of-sample) ──► note_prediction
     ──► ua_learner.make_row(coverage=temp_covered_s / real day length) + ingest
     ──► UaState ──► RuntimeStore; new DayAccum keeps the counter baselines
   (quality-gated: degree_hours >= 24, delivered_kwh in [0.5, 200],
-   temperature coverage >= 90 %)
+   temperature and required heat coverage >= 90 %)
   A sampling gap > SAMPLE_GAP_REBASELINE_S re-baselines the energy counters
   instead of crediting the outage's jump.
 
@@ -84,8 +84,8 @@ Forecast rebuild (on the :00/:15/:30/:45 slot grid, fuel-override edits, or
 price-entity changes via the recompute throttle; serialized by a lock,
 requests coalesced, prices read after the weather await):
   day-ahead + estimated price slots + hourly weather temps
-    ──► forecast.build_source_forecast (per curve/dynamic_fixed source)
-    ──► forecast.combined_slots (union by exact time boundary, cheapest tagged)
+    ──► forecast.forecast_grid (once) + project_source (per electric source)
+    ──► forecast.combined_slots (preserve price grid and flag missing projections)
     ──► HubData.forecast / forecast_combined ──► SourceCostForecastSensor / HubCostForecastSensor
 ```
 
@@ -155,9 +155,9 @@ requests coalesced, prices read after the weather await):
 - **Store schema (v1)**: one `Store` per hub entry
   (`STORAGE_VERSION = 1`, key `live_heating_costs.{entry_id}`), holding:
   `ua` (`UaState.to_dict()` — seed, learned, sample_count, rolling_mae_kwh,
-  last_predicted_kwh, rows), `day_accum` (`DayAccum.to_dict()` — date,
+  last_predicted_kwh, last_quality_date, rows), `day_accum` (`DayAccum.to_dict()` — date,
   degree_hours, delivered/electricity/wood kWh, per-source kWh, last-seen
-  energy counters, `last_tick_utc`, `temp_covered_s`), `wood_log` (capped
+  energy counters, `last_tick_utc`, `temp_covered_s`, `heat_covered_s`), `wood_log` (capped
   to the last 500 entries), `fuel_price_overrides`, `last_event_ts`
   (per-source, for event-mode debounce), and `backfill_done`. Significant
   events save within 10 s (`SAVE_DELAY_S`); the 60 s sampling tick within
@@ -165,6 +165,16 @@ requests coalesced, prices read after the weather await):
   a pending write *earlier* (plain `Store.async_delay_save` postpones it to
   the newest deadline, which a steady tick would do forever); HA's
   final-write hook flushes on shutdown and unload saves immediately.
+  Store serializes detached snapshots in a worker and writes atomically.
+  Incremental snapshots reuse the unchanged rows without mutating an
+  earlier snapshot. The file remains a complete JSON document.
+- The minute sampler consumes meter, indoor and ventilation readings. The
+  two-second throttle handles changes affecting the live view, including
+  external demand, pump temperatures and crossings of the standby threshold.
+  The heating indicator follows the latest reading. The COP window still
+  accounts for idle and defrost energy. Daily heat uses the interval's
+  modeled COP during heating and zero during observed non-heating intervals,
+  so it only applies those losses once.
 - **Outdoor temperature is a chain, not one entity** (`temp_source.py`): a
   curve source resolves `pump reading -> per-source override -> hub sensor ->
   weather entity`, and the hub's own temperature (degree-hour accumulation,
@@ -200,8 +210,10 @@ timestamps and never access HA. The legacy demand path and entity identities
 remain available; no model actuates devices.
 
 Five-minute features and pre-issued one-hour forecasts are retained for 90 days
-in the existing Store under a versioned `shadow` payload. Configuration changes
-invalidate validation evidence. Calibration readiness is cached between new
+in the existing Store under a versioned `shadow` payload. A fingerprint
+covers effective source settings and hub inputs as well as the profile.
+Old stores retain their observations on upgrade. Subsequent meter or curve
+changes invalidate validation evidence. Renaming a source preserves it. Calibration readiness is cached between new
 features; full feature histories are excluded from sensor attributes. Offline
 bounded fitting runs through the host heavy-job wrapper. See
 [demand-model.md](demand-model.md) for calibration and activation requirements.

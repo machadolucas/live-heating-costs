@@ -23,7 +23,14 @@ class RuntimeStore:
     def __init__(self, hass: HomeAssistant, entry_id: str) -> None:
         self._hass = hass
         self._store: Store[dict] = Store(
-            hass, STORAGE_VERSION, STORAGE_KEY_TEMPLATE.format(entry_id=entry_id)
+            hass,
+            STORAGE_VERSION,
+            STORAGE_KEY_TEMPLATE.format(entry_id=entry_id),
+            # Snapshots are detached from mutable counters, and previous
+            # immutable rows are only ever shared for reading. Let Store
+            # encode the multi-megabyte history in its worker thread.
+            serialize_in_event_loop=False,
+            atomic_writes=True,
         )
         self._latest: dict = {}
         # Marks the currently scheduled write's deadline; cleared when that

@@ -104,15 +104,20 @@ function fmtTick(v) {
 // `ranking` array. Prefers an entity_id ending `_cheapest_source` (the
 // documented naming) but falls back to any match so a rename doesn't break
 // auto-discovery.
-function discoverMainEntity(hass) {
+function discoverMainEntity(hass, forecastId) {
   if (!hass || !hass.states) return null;
-  const candidates = Object.keys(hass.states)
+  let candidates = Object.keys(hass.states)
     .filter((id) => id.startsWith("sensor."))
     .filter((id) => {
       const a = hass.states[id].attributes || {};
       return a.integration === "live_heating_costs" && Array.isArray(a.ranking);
     })
     .sort();
+  if (forecastId) {
+    const paired = candidates.find((id) => hass.states[id].attributes.forecast_entity_id === forecastId);
+    if (paired) return paired;
+    candidates = candidates.filter((id) => !Object.hasOwn(hass.states[id].attributes, "forecast_entity_id"));
+  }
   if (!candidates.length) return null;
   return candidates.find((id) => id.endsWith("_cheapest_source")) || candidates[0];
 }
@@ -137,6 +142,10 @@ function discoverForecastEntity(hass) {
 // ranking[0] would disagree with the sensor's own state.
 function cheapestRow(ranking) {
   return (Array.isArray(ranking) ? ranking : []).find((r) => r && r.capacity_kw > 0) || null;
+}
+
+function moreInfoAttrs(entityId) {
+  return entityId ? ` role="button" tabindex="0" data-more-info="${esc(entityId)}"` : "";
 }
 
 // "Nice" gridline step for a value span: the {1, 2, 5}×10^n ladder, picking
@@ -165,6 +174,9 @@ function registerCard(card) {
 }
 
 const CARD_CSS = `
+@keyframes lhc-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
+/* The card renders in light DOM. Keep its selectors off adjacent cards. */
+live-heating-costs-card {
   ha-card { padding: 0; overflow: hidden; }
 
   /* One header row: title · meta (demand + mix) · view toggle. On a narrow
@@ -176,11 +188,13 @@ const CARD_CSS = `
   .meta { display: inline-flex; align-items: center; flex-wrap: wrap; gap: 6px 8px; min-width: 0; }
   .viewtoggle { flex: 0 0 auto; margin-left: auto; display: inline-flex; border-radius: 12px;
           overflow: hidden; border: 1px solid var(--divider-color, rgba(127,127,127,0.4)); }
-  .vbtn { padding: 3px 10px; font-size: 0.72em; text-transform: uppercase; letter-spacing: 0.03em;
+  .vbtn { background: transparent; border: 0; font: inherit; padding: 3px 10px;
+          font-size: 0.72em; text-transform: uppercase; letter-spacing: 0.03em;
           cursor: pointer; user-select: none; color: var(--secondary-text-color); }
   .vbtn.active { background: var(--primary-color); color: var(--text-primary-color, #fff); }
+  .vbtn:focus-visible { outline: 2px solid currentColor; outline-offset: -2px; }
 
-  .pill { font-size: 0.74em; font-weight: 600; padding: 2px 9px; border-radius: 10px; white-space: nowrap; }
+  .pill { font-size: 0.74em; font-weight: 600; padding: 2px 9px; border-radius: 10px; overflow-wrap: anywhere; }
   .pill.ok { background: color-mix(in srgb, var(--success-color, #4caf50) 20%, transparent);
           color: var(--success-color, #4caf50); }
   .pill.bad { background: color-mix(in srgb, var(--error-color, #db4437) 18%, transparent);
@@ -194,23 +208,24 @@ const CARD_CSS = `
 
   /* Two columns on a wide card, one when narrow — row-major, so the ranking
      still reads 1 2 / 3 4 / 5 6 cheapest-first. */
-  .rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(330px, 1fr));
+  .rows { display: grid; grid-template-columns: repeat(auto-fill, minmax(min(100%, 330px), 1fr));
           column-gap: 8px; }
-  .row { display: flex; align-items: center; gap: 8px; min-width: 0; font-size: 0.86em;
+  .row { display: flex; flex-wrap: wrap; align-items: center; gap: 3px 8px; min-width: 0; font-size: 0.86em;
           padding: 5px 12px; border-left: 3px solid transparent; }
   .row:hover { background: color-mix(in srgb, var(--primary-text-color) 6%, transparent); }
   .row.cheapest { border-left-color: var(--primary-color);
           background: color-mix(in srgb, var(--primary-color) 7%, transparent); }
   .row.cheapest:hover { background: color-mix(in srgb, var(--primary-color) 14%, transparent); }
-  .row .name { flex: 1 1 auto; min-width: 0; font-weight: 600; display: flex; align-items: center;
+  .row .name { flex: 1 1 80px; min-width: 0; font-weight: 600; display: flex; align-items: center;
           gap: 5px; white-space: nowrap; overflow: hidden; }
   .row .name .label { min-width: 0; overflow: hidden; text-overflow: ellipsis; }
   .dot { width: 7px; height: 7px; border-radius: 50%; background: #ff9800; flex: 0 0 auto;
           animation: lhc-pulse 1.6s ease-in-out infinite; }
-  .chip { font-size: 0.6em; text-transform: uppercase; letter-spacing: 0.03em; padding: 1px 5px;
+  .badges { flex: 0 0 100%; display: flex; flex-wrap: wrap; gap: 5px; }
+  .chip { font-size: 0.7em; text-transform: uppercase; letter-spacing: 0.03em; padding: 1px 5px;
           border-radius: 6px; background: var(--secondary-background-color, rgba(127,127,127,0.15));
           color: var(--secondary-text-color); flex: 0 0 auto; }
-  .chip.ok { text-transform: none; letter-spacing: 0; font-size: 0.68em; font-weight: 600;
+  .chip.ok { text-transform: none; letter-spacing: 0; font-size: 0.74em; font-weight: 600;
           background: color-mix(in srgb, var(--success-color, #4caf50) 20%, transparent);
           color: var(--success-color, #4caf50); }
   .cap, .cop { color: var(--secondary-text-color); font-size: 0.86em; white-space: nowrap; flex: 0 0 auto; }
@@ -223,7 +238,6 @@ const CARD_CSS = `
   .exrow { display: flex; justify-content: space-between; gap: 8px; font-size: 0.76em;
           color: var(--secondary-text-color); line-height: 1.45; padding: 1px 0; }
   .exrow:hover { background: color-mix(in srgb, var(--primary-text-color) 6%, transparent); }
-  @keyframes lhc-pulse { 0%, 100% { opacity: 1; } 50% { opacity: 0.35; } }
 
   .forecast { padding: 6px ${FORECAST_PAD_X}px 12px; }
   svg.strip { display: block; width: 100%; height: ${VB_H}px; cursor: crosshair;
@@ -239,6 +253,7 @@ const CARD_CSS = `
   .legchip.bold { font-weight: 700; color: var(--primary-text-color); }
   .swatch { width: 9px; height: 9px; border-radius: 50%; background: var(--c, var(--primary-color));
           display: inline-block; flex: 0 0 auto; }
+}
 `;
 
 class LiveHeatingCostsCard extends HTMLElement {
@@ -341,14 +356,20 @@ class LiveHeatingCostsCard extends HTMLElement {
     if (this._config.entity) return this._config.entity;
     const states = (this._hass && this._hass.states) || {};
     if (!this._mainIdCache || !states[this._mainIdCache]) {
-      this._mainIdCache = discoverMainEntity(this._hass);
+      this._mainIdCache = discoverMainEntity(this._hass, this._config.forecast_entity);
     }
     return this._mainIdCache;
   }
 
-  _forecastEntityId() {
+  _forecastEntityId(mainId) {
     if (this._config.forecast_entity) return this._config.forecast_entity;
     const states = (this._hass && this._hass.states) || {};
+    const mainAttrs = states[mainId]?.attributes;
+    if (mainAttrs && Object.hasOwn(mainAttrs, "forecast_entity_id")) {
+      return mainAttrs.forecast_entity_id;
+    }
+    if (mainId && !Array.isArray(mainAttrs?.ranking)) return null;
+    // Older hubs do not identify their companion sensor.
     if (!this._fcIdCache || !states[this._fcIdCache]) {
       this._fcIdCache = discoverForecastEntity(this._hass);
     }
@@ -366,14 +387,11 @@ class LiveHeatingCostsCard extends HTMLElement {
     return this._colorMap.get(id);
   }
 
-  _ensureColors(mainState, forecastState) {
+  _ensureColors(mainState, names) {
     const ranking = (mainState && mainState.attributes && mainState.attributes.ranking) || [];
-    ranking.forEach((r) => this._colorFor(r.subentry_id));
-    const fa = (forecastState && forecastState.attributes) || {};
-    Object.keys(fa.names || {}).forEach((id) => this._colorFor(id));
-    (Array.isArray(fa.slots) ? fa.slots : []).forEach((s) => {
-      Object.keys(s.costs || {}).forEach((id) => this._colorFor(id));
-    });
+    (Array.isArray(ranking) ? ranking : []).forEach((r) => this._colorFor(r.subentry_id));
+    Object.keys(names).forEach((id) => this._colorFor(id));
+    this._slotSourceIds.forEach((id) => this._colorFor(id));
   }
 
   // subentry_id → the source's own heat-cost sensor, so a legend chip can open
@@ -402,27 +420,24 @@ class LiveHeatingCostsCard extends HTMLElement {
     const title =
       "House heat demand right now (heat-loss coefficient × temperature deficit, " +
       "or the external demand entity)";
-    return `<span class="${cls}" data-more-info="${esc(a.demand_entity_id || "")}" title="${esc(
+    return `<span class="${cls}"${moreInfoAttrs(a.demand_entity_id)} title="${esc(
       title,
     )}">${text}</span>`;
   }
 
-  _headHtml(mainState, showForecast) {
+  _headHtml(mainState, mainId, showForecast) {
     const title = this._config.title || "Heating costs";
     const a = (mainState && mainState.attributes) || {};
-    const mainId = this._mainEntityId();
     const pill = this._demandPillHtml(a);
     const mix =
       a.blended_cost_c_per_kwh != null
-        ? `<span class="mix" data-more-info="${esc(
-            mainId || "",
-          )}" title="Demand-weighted average cost of the sources currently allocated">mix ${fmt1(
+        ? `<span class="mix"${moreInfoAttrs(mainId)} title="Demand-weighted average cost of the sources currently allocated">mix ${fmt1(
             a.blended_cost_c_per_kwh,
           )} c/kWh</span>`
         : "";
     const s = a.shadow;
     const shadow = s && s.status !== "disabled"
-      ? `<span class="pill" data-more-info="${esc(a.shadow_entity_id || "")}" title="One-hour estimate. Current-operation continuation is a scenario; calibration and validation are required before activation.">${s.active ? "Validated" : "Shadow"}: ${s.total_kw == null ? "awaiting inputs" : `${fmt1(s.total_kw)} kW total · ${s.remaining_kw == null ? "unknown" : fmt1(s.remaining_kw)} kW remaining`}</span>`
+      ? `<span class="pill"${moreInfoAttrs(a.shadow_entity_id)} title="One-hour estimate. Current-operation continuation is a scenario; calibration and validation are required before activation.">${s.active ? "Validated" : "Shadow"}: ${s.total_kw == null ? "awaiting inputs" : `${fmt1(s.total_kw)} kW total · ${s.remaining_kw == null ? "unknown" : fmt1(s.remaining_kw)} kW remaining`}</span>`
       : "";
     const meta = pill || mix || shadow ? `<span class="meta">${pill}${mix}${shadow}</span>` : "";
     return `<div class="head"><span class="title">${esc(title)}</span>${meta}${
@@ -433,7 +448,7 @@ class LiveHeatingCostsCard extends HTMLElement {
   // ---- Now view ---------------------------------------------------------
 
   _rowHtml(r, isCheapest) {
-    const dot = r.active ? `<span class="dot" title="active"></span>` : "";
+    const dot = r.heating === true ? `<span class="dot" title="Delivering heat now"></span>` : "";
     const measured = r.measured_blend ? `<span class="chip" title="COP model reconciled with metered electricity; not a heat meter">adjusted COP</span>` : "";
     const covers =
       r.allocated_kw > 0
@@ -452,11 +467,12 @@ class LiveHeatingCostsCard extends HTMLElement {
     const cop = r.cop != null ? `<span class="cop">COP ${fmt1(r.cop)}</span>` : "";
     return `<div class="row${
       isCheapest ? " cheapest" : ""
-    }" role="button" tabindex="0" data-more-info="${esc(r.entity_id || "")}">
-      <span class="name"><span class="label">${esc(r.name)}</span>${dot}${measured}${covers}</span>
+    }"${moreInfoAttrs(r.entity_id)}>
+      <span class="name"><span class="label">${esc(r.name)}</span>${dot}</span>
       ${cap}
       ${cop}
       <span class="cost">${fmt1(r.cost_c_per_kwh)} c/kWh</span>
+      ${measured || covers ? `<span class="badges">${measured}${covers}</span>` : ""}
     </div>`;
   }
 
@@ -474,9 +490,7 @@ class LiveHeatingCostsCard extends HTMLElement {
     const exclHtml = excluded.length
       ? `<div class="excluded">${excluded
           .map((x) => {
-            const eid = esc(x.entity_id || "");
-            const focusable = x.entity_id ? ` role="button" tabindex="0"` : "";
-            return `<div class="exrow" data-more-info="${eid}"${focusable}><span>${esc(
+            return `<div class="exrow"${moreInfoAttrs(x.entity_id)}><span>${esc(
               x.name,
             )}</span><span>${esc(reasonLabel(x.reason))}</span></div>`;
           })
@@ -536,21 +550,19 @@ class LiveHeatingCostsCard extends HTMLElement {
 
   _hourLabels(rangeStart, rangeEnd, stepHours) {
     const labels = [];
-    let t = new Date(rangeStart);
-    t.setMinutes(0, 0, 0);
-    if (t <= rangeStart) t = new Date(t.getTime() + 3600000);
-    let guard = 0;
-    while (t.getHours() % stepHours !== 0 && guard++ < 48) {
-      t = new Date(t.getTime() + 3600000);
-    }
+    let t = rangeStart;
     while (t < rangeEnd) {
-      labels.push(new Date(t));
-      t = new Date(t.getTime() + stepHours * 3600000);
+      // Check wall-clock hour boundaries after each offset change, including DST.
+      const toHour = ((60 - t.getMinutes()) * 60 - t.getSeconds()) * 1000 - t.getMilliseconds();
+      t = new Date(t.getTime() + toHour);
+      if (t < rangeEnd && t.getMinutes() === 0 && t.getHours() % stepHours === 0) {
+        labels.push(t);
+      }
     }
     return labels;
   }
 
-  _timelineSvg(shown, names, rangeStart, rangeEnd) {
+  _timelineSvg(shown, rangeStart, rangeEnd) {
     const W = this._VB_W;
     const H = VB_H;
     const hatchId = `lhc-hatch-${this._uid}`;
@@ -567,7 +579,7 @@ class LiveHeatingCostsCard extends HTMLElement {
     let yMax = 1;
     let yMin = 0;
     if (allCosts.length) {
-      const sorted = [...allCosts].sort((x, y) => x - y);
+      const sorted = allCosts.sort((x, y) => x - y);
       const p95 = sorted[Math.min(sorted.length - 1, Math.floor(0.95 * (sorted.length - 1)))];
       const actualMax = sorted[sorted.length - 1];
       const actualMin = sorted[0];
@@ -607,10 +619,10 @@ class LiveHeatingCostsCard extends HTMLElement {
     // forecast) is as unknown as one with no cheapest at all → neutral.
     let band = "";
     let lastRealEnd = null;
-    let anyEstimated = false;
+    let firstEstimatedStart = null;
     shown.forEach((s) => {
-      const s0 = Math.max(new Date(s.start).getTime(), rangeStart.getTime());
-      const s1 = Math.min(new Date(s.end).getTime(), rangeEnd.getTime());
+      const s0 = Math.max(s.startMs, rangeStart.getTime());
+      const s1 = Math.min(s.endMs, rangeEnd.getTime());
       if (s1 <= s0) return;
       const x0 = x(s0);
       const x1 = x(s1);
@@ -620,7 +632,7 @@ class LiveHeatingCostsCard extends HTMLElement {
         x1 - x0,
       )}" height="${BAND_H}" fill="${color}"></rect>`;
       if (s.estimated) {
-        anyEstimated = true;
+        firstEstimatedStart ??= s0;
         band += `<rect x="${x0}" y="${BAND_TOP}" width="${Math.max(
           0,
           x1 - x0,
@@ -630,23 +642,34 @@ class LiveHeatingCostsCard extends HTMLElement {
       }
     });
 
-    // Per-source cost polylines, split into segments so estimated slots can
-    // be dashed independently and a gap (unknown cost) simply isn't drawn.
-    // Static sources have a flat cost in every slot, so they draw as a flat
-    // line with no special handling.
+    // Each price is valid for its whole interval, including an isolated or
+    // final slot. Start a new path segment after a gap or change in provenance.
     let lines = "";
-    for (const id of this._colorMap.keys()) {
+    for (const id of this._slotSourceIds) {
       const color = this._colorMap.get(id);
-      for (let i = 0; i < shown.length - 1; i++) {
-        const c0 = (shown[i].costs || {})[id];
-        const c1 = (shown[i + 1].costs || {})[id];
-        if (c0 == null || c1 == null) continue;
-        const x0 = x(new Date(shown[i].start).getTime());
-        const x1 = x(new Date(shown[i + 1].start).getTime());
-        const dashed = shown[i].estimated || shown[i + 1].estimated;
-        lines += `<line x1="${x0}" y1="${y(c0)}" x2="${x1}" y2="${y(c1)}" stroke="${color}" stroke-width="1.6" fill="none" ${
-          dashed ? 'stroke-dasharray="3,2"' : ""
-        }></line>`;
+      const paths = ["", ""];
+      let previous = null;
+      for (const slot of shown) {
+        const cost = slot.costs?.[id];
+        if (cost == null) {
+          previous = null;
+          continue;
+        }
+        const estimated = Number(!!slot.estimated);
+        const height = y(cost);
+        const end = `H${x(slot.endMs)}`;
+        if (previous?.endMs === slot.startMs && !!previous.estimated === !!slot.estimated) {
+          paths[estimated] += `V${height}${end}`;
+        } else {
+          paths[estimated] += `M${x(slot.startMs)},${height}${end}`;
+        }
+        previous = slot;
+      }
+      for (const [estimated, path] of paths.entries()) {
+        if (!path) continue;
+        lines += `<path d="${path}" stroke="${color}" stroke-width="1.6" fill="none" ${
+          estimated ? 'stroke-dasharray="3,2"' : ""
+        }></path>`;
       }
     }
 
@@ -673,13 +696,13 @@ class LiveHeatingCostsCard extends HTMLElement {
     const nowLine =
       `<line x1="${GUTTER}" y1="${CHART_TOP}" x2="${GUTTER}" y2="${BAND_BOTTOM}" stroke="var(--primary-color)" stroke-width="2"></line>` +
       `<text x="${GUTTER + 4}" y="${CHART_TOP - 6}" class="now-label">now ${esc(
-        fmtClock(new Date()),
+        fmtClock(rangeStart),
       )}</text>`;
 
     // End-of-real-data boundary, beyond which slots are extrapolated.
     let marker = "";
-    if (anyEstimated && lastRealEnd != null) {
-      const mx = x(lastRealEnd);
+    if (firstEstimatedStart != null) {
+      const mx = x(lastRealEnd ?? firstEstimatedStart);
       const labelW = 58; // rough width of "≈ estimate" at 11px
       const fitsRight = mx + 4 + labelW <= W;
       marker =
@@ -707,7 +730,7 @@ class LiveHeatingCostsCard extends HTMLElement {
     </svg>`;
   }
 
-  _legendHtml(mainState, names, slots) {
+  _legendHtml(mainState, names) {
     const ranking =
       (mainState && mainState.attributes && Array.isArray(mainState.attributes.ranking)
         ? mainState.attributes.ranking
@@ -721,59 +744,66 @@ class LiveHeatingCostsCard extends HTMLElement {
         (mainState && mainState.attributes && mainState.attributes.excluded) ||
         []
       ).map((x) => x.subentry_id),
+      ...this._slotSourceIds,
     ]);
-    (Array.isArray(slots) ? slots : []).forEach((s) => {
-      Object.keys(s.costs || {}).forEach((id) => visible.add(id));
-    });
     const entities = this._entityMap(mainState);
     const chips = [...this._colorMap.entries()]
       .filter(([id]) => visible.has(id))
       .map(([id, color]) => {
         const label = (names && names[id]) || id;
         const bold = id === cheapestId ? " bold" : "";
-        return `<span class="legchip${bold}" style="--c:${color}" data-more-info="${esc(
-          entities.get(id) || "",
-        )}"><span class="swatch"></span>${esc(label)}</span>`;
+        return `<span class="legchip${bold}" style="--c:${color}"${moreInfoAttrs(entities.get(id))}><span class="swatch"></span>${esc(label)}</span>`;
       })
       .join("");
     return chips ? `<div class="legend">${chips}</div>` : "";
   }
 
-  _readoutHtml(names) {
+  _readoutText(names) {
     const slot = this._tapped;
-    if (!slot) return `<div class="readout"></div>`;
-    const range = `${fmtClock(new Date(slot.start))}–${fmtClock(new Date(slot.end))}`;
-    const costs = slot.costs || {};
-    const entries = Object.keys(costs)
-      .filter((id) => costs[id] != null)
-      .map((id) => ({ name: (names && names[id]) || id, cost: costs[id] }))
-      .sort((p, q) => p.cost - q.cost);
-    const line = entries.map((e) => `${esc(e.name)}: ${fmt1(e.cost)} c`).join(" · ");
-    const est = slot.estimated ? " (estimated)" : "";
-    const partial = slot.partial ? " · heat-pump cost unknown (no temperature forecast)" : "";
-    return `<div class="readout">${range} — ${line || "no data"}${est}${partial}</div>`;
+    if (!slot) return "";
+    const range = `${fmtClock(new Date(slot.startMs))}–${fmtClock(new Date(slot.endMs))}`;
+    const entries = Object.entries(slot.costs || {});
+    const priced = entries.filter(([, cost]) => cost != null).sort((a, b) => a[1] - b[1]);
+    const unavailable = entries.filter(([, cost]) => cost == null);
+    const labels = priced.map(([id, cost]) => `${names[id] || id}: ${fmt1(cost)} c`);
+    labels.push(...unavailable.map(([id]) => `${names[id] || id}: unavailable`));
+    if (slot.partial) labels.push("Some heat-pump costs unknown (no temperature forecast)");
+    return `${range}${slot.estimated ? " (estimated)" : ""} — ${labels.join(" · ") || "no cost data"}`;
+  }
+
+  _updateReadout(slot) {
+    if (slot === this._tapped) return;
+    this._tapped = slot;
+    const readout = this._content.querySelector(".readout");
+    if (readout && this._chartState) {
+      readout.textContent = this._readoutText(this._chartState.names);
+    }
   }
 
   _forecastHtml(mainState, forecastState) {
     const a = forecastState && forecastState.attributes;
     const slots = a && Array.isArray(a.slots) ? a.slots : [];
-    if (!forecastState || !slots.length) {
+    if (slots !== this._slotSource) {
+      this._slotSource = slots;
+      this._parsedSlots = slots
+        .map((s) => ({ ...s, startMs: Date.parse(s.start), endMs: Date.parse(s.end) }))
+        .filter((s) => s.startMs < s.endMs)
+        .sort((a, b) => a.startMs - b.startMs);
+      this._slotSourceIds = new Set(this._parsedSlots.flatMap((s) => Object.keys(s.costs || {})));
+    }
+    const rangeStart = new Date();
+    const horizonEnd = rangeStart.getTime() + this._hours() * 3600000;
+    const shown = this._parsedSlots.filter((s) => s.endMs > rangeStart.getTime() && s.startMs < horizonEnd);
+    if (!shown.length) {
+      this._chartState = null;
+      this._tapped = null;
+      this._pinned = false;
       return `<div class="hint">No forecast available yet.</div>`;
     }
     const names = a.names || {};
-    const hours = this._hours();
-    const now = new Date();
-    const horizonEnd = new Date(now.getTime() + hours * 3600000);
-    const shown = slots
-      .filter((s) => new Date(s.end) > now && new Date(s.start) < horizonEnd)
-      .sort((x, y) => new Date(x.start) - new Date(y.start));
-    if (!shown.length) {
-      return `<div class="hint">No forecast available yet.</div>`;
-    }
-    this._ensureColors(mainState, forecastState);
-    const rangeStart = now;
-    const lastEnd = new Date(shown[shown.length - 1].end);
-    const rangeEnd = lastEnd < horizonEnd ? lastEnd : horizonEnd;
+    this._ensureColors(mainState, names);
+    const lastEnd = shown.reduce((latest, slot) => Math.max(latest, slot.endMs), rangeStart.getTime());
+    const rangeEnd = new Date(Math.min(lastEnd, horizonEnd));
     // The tapped/hovered slot is an object from an *older* attribute
     // snapshot; re-resolve it by start so the readout shows today's costs,
     // and drop it once its slot has scrolled out of the window.
@@ -789,10 +819,10 @@ class LiveHeatingCostsCard extends HTMLElement {
     this._VB_W = this._width || 800;
     // Cached so the click/hover handlers can map a pointer position back to a
     // slot without rebuilding the whole forecast.
-    this._chartState = { shown, rangeStart, rangeEnd, vbW: this._VB_W };
-    const svg = this._timelineSvg(shown, names, rangeStart, rangeEnd);
-    const readout = this._readoutHtml(names);
-    const legend = this._legendHtml(mainState, names, slots);
+    this._chartState = { shown, rangeStart, rangeEnd, vbW: this._VB_W, names };
+    const svg = this._timelineSvg(shown, rangeStart, rangeEnd);
+    const readout = `<div class="readout">${esc(this._readoutText(names))}</div>`;
+    const legend = this._legendHtml(mainState, names);
     return `<div class="forecast">${svg}${readout}${legend}</div>`;
   }
 
@@ -800,8 +830,8 @@ class LiveHeatingCostsCard extends HTMLElement {
 
   _toggleHtml() {
     return `<span class="viewtoggle">
-      <span class="vbtn${this._view === "now" ? " active" : ""}" data-view="now">Now</span>
-      <span class="vbtn${this._view === "forecast" ? " active" : ""}" data-view="forecast">Forecast</span>
+      <button type="button" class="vbtn${this._view === "now" ? " active" : ""}" aria-pressed="${this._view === "now"}" data-view="now">Now</button>
+      <button type="button" class="vbtn${this._view === "forecast" ? " active" : ""}" aria-pressed="${this._view === "forecast"}" data-view="forecast">Forecast</button>
     </span>`;
   }
 
@@ -824,21 +854,19 @@ class LiveHeatingCostsCard extends HTMLElement {
     if (!rect || !(rect.width > 0)) return null;
     const scale = vbW > 0 ? rect.width / vbW : 1;
     const px = scale > 0 ? (clientX - rect.left) / scale : 0;
-    const plotW = vbW - GUTTER;
-    const frac = plotW > 0 ? Math.max(0, Math.min(1, (px - GUTTER) / plotW)) : 0;
-    const t = rangeStart.getTime() + frac * (rangeEnd.getTime() - rangeStart.getTime());
-    return (
-      shown.find((s) => t >= new Date(s.start).getTime() && t < new Date(s.end).getTime()) ||
-      shown[shown.length - 1] ||
-      null
-    );
+    if (px < GUTTER || px > vbW || vbW <= GUTTER) return null;
+    const frac = (px - GUTTER) / (vbW - GUTTER);
+    const end = rangeEnd.getTime();
+    const t = Math.min(end - 1, rangeStart.getTime() + frac * (end - rangeStart.getTime()));
+    return shown.find((s) => t >= s.startMs && t < s.endMs) || null;
   }
 
   _onClick(e) {
     const vbtn = e.target.closest("[data-view]");
     if (vbtn) {
+      if (this._view === vbtn.dataset.view) return;
       this._view = vbtn.dataset.view;
-      this._sig = null;
+      if (!this._pinned) this._tapped = null;
       this._render();
       return;
     }
@@ -853,25 +881,15 @@ class LiveHeatingCostsCard extends HTMLElement {
       if (!slot) return;
       // Tapping the already-pinned slot unpins it and hands control back to
       // hover; tapping a different one moves the pin.
-      if (this._pinned && this._tapped && this._tapped.start === slot.start) {
-        this._pinned = false;
-      } else {
-        this._tapped = slot;
-        this._pinned = true;
-      }
-      this._sig = null;
-      this._render();
+      this._pinned = !(this._pinned && this._tapped === slot);
+      this._updateReadout(slot);
     }
   }
 
   _onPointerMove(e) {
     if (this._pinned) return;
     const strip = e.target.closest && e.target.closest("svg.strip");
-    if (!strip) return;
-    const slot = this._slotAt(strip, e.clientX);
-    if (!slot || (this._tapped && this._tapped.start === slot.start)) return;
-    this._tapped = slot;
-    this._render();
+    this._updateReadout(this._slotAt(strip, e.clientX));
   }
 
   _onKeyDown(e) {
@@ -886,18 +904,16 @@ class LiveHeatingCostsCard extends HTMLElement {
   // entity changes and keeps the same object otherwise, so comparing the two
   // state objects by identity is exact — no JSON.stringify of the (large)
   // ranking/slots attributes on every hass update.
-  _signature() {
-    const mainId = this._mainEntityId();
-    const fcId = this._forecastEntityId();
+  _signature(mainId) {
+    const forecasting = this._config.show_forecast !== false && this._view === "forecast";
+    const fcId = forecasting ? this._forecastEntityId(mainId) : null;
     return [
-      this._config,
-      this._view,
-      Math.floor(Date.now() / 60000),
-      Math.round(this._width || 0),
       mainId ? this._hass.states[mainId] : null,
       fcId ? this._hass.states[fcId] : null,
-      this._tapped ? this._tapped.start : "",
-      this._pinned,
+      this._config,
+      this._view,
+      forecasting ? Math.floor(Date.now() / 60000) : 0,
+      forecasting ? this._width : 0,
     ];
   }
 
@@ -905,12 +921,12 @@ class LiveHeatingCostsCard extends HTMLElement {
     return !!a && !!b && a.length === b.length && a.every((v, i) => v === b[i]);
   }
 
-  // The more-info key of the focused element inside this card, if any.
+  // The action of the focused element inside this card, if any.
   _focusedKey() {
     const root = typeof this.getRootNode === "function" ? this.getRootNode() : null;
     const active = (root && root.activeElement) || document.activeElement;
     if (!active || !this._content || !this._content.contains(active)) return null;
-    return active.dataset ? active.dataset.moreInfo || null : null;
+    return active.dataset?.view || active.dataset?.moreInfo || null;
   }
 
   _render() {
@@ -932,21 +948,22 @@ class LiveHeatingCostsCard extends HTMLElement {
       this._card.appendChild(this._content);
       this._card.addEventListener("click", (e) => this._onClick(e));
       this._card.addEventListener("pointermove", (e) => this._onPointerMove(e));
+      this._card.addEventListener("pointerleave", () => {
+        if (!this._pinned) this._updateReadout(null);
+      });
       this._card.addEventListener("keydown", (e) => this._onKeyDown(e));
     }
-    const sig = this._signature();
+    const mainId = this._mainEntityId();
+    const sig = this._signature(mainId);
     if (this._sameSignature(sig, this._sig)) return;
     this._sig = sig;
 
     const showForecast = this._config.show_forecast !== false;
     if (!showForecast) this._view = "now";
 
-    const mainId = this._mainEntityId();
-    const mainState = mainId ? this._hass.states[mainId] : null;
-    const fcId = this._forecastEntityId();
-    const fcState = fcId ? this._hass.states[fcId] : null;
+    const [mainState, fcState] = sig;
 
-    const head = this._headHtml(mainState, showForecast);
+    const head = this._headHtml(mainState, mainId, showForecast);
     const body =
       this._view === "forecast"
         ? this._forecastHtml(mainState, fcState)
@@ -958,8 +975,8 @@ class LiveHeatingCostsCard extends HTMLElement {
     const focusKey = this._focusedKey();
     this._content.innerHTML = `${head}${body}`;
     if (focusKey) {
-      const target = [...this._content.querySelectorAll("[tabindex]")].find(
-        (el) => el.dataset && el.dataset.moreInfo === focusKey,
+      const target = [...this._content.querySelectorAll("[tabindex], [data-view]")].find(
+        (el) => (el.dataset?.view || el.dataset?.moreInfo) === focusKey,
       );
       if (target && typeof target.focus === "function") target.focus();
     }
@@ -978,7 +995,8 @@ class LiveHeatingCostsCardEditor extends HTMLElement {
 
   set hass(hass) {
     this._hass = hass;
-    this._render();
+    if (this._form) this._form.hass = hass;
+    else this._render();
   }
 
   _schema() {
@@ -1023,6 +1041,7 @@ class LiveHeatingCostsCardEditor extends HTMLElement {
     if (!this._form) {
       this._form = document.createElement("ha-form");
       this.appendChild(this._form);
+      this._form.schema = this._schema();
       this._form.computeLabel = (s) => this._labels()[s.name] || s.name;
       this._form.addEventListener("value-changed", (ev) => {
         ev.stopPropagation();
@@ -1040,7 +1059,6 @@ class LiveHeatingCostsCardEditor extends HTMLElement {
       });
     }
     this._form.hass = this._hass;
-    this._form.schema = this._schema();
     this._form.data = {
       ...this._config,
       hours: String(this._config.hours === 48 ? 48 : 24),

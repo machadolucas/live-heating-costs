@@ -10,21 +10,21 @@ header toggle:
   with a bottom band coloured by whichever source is cheapest each slot.
 
 The card is configurable from the dashboard UI (a visual editor) as well as
-YAML, and auto-discovers the integration's sensors when `entity` /
-`forecast_entity` are omitted.
+YAML. If you select one hub sensor, the card finds its companion in the same
+hub. If you select neither, it discovers both. Older hub sensors use the
+original independent discovery rules.
 
-Nearly everything clickable on the card — rows, excluded rows, the demand
-pill, the mix label, legend chips — opens the relevant sensor's HA more-info
-dialog (click, or Enter/Space when focused). Every value also carries a
-`title` tooltip explaining what it means, so the card teaches its own
-vocabulary without a legend of its own.
+Rows, excluded rows, the demand pill, the mix label and legend chips open the
+relevant sensor's HA more-info dialog when its entity is known. Click or use
+Enter/Space when focused. The Now and Forecast buttons also work with the
+keyboard.
 
 ## Now view
 
 ```
 Heating costs                          ▲ 3.2 kW demand  mix 1.9 c/kWh  [Now] Forecast
 ────────────────────────────────────────────────────────────────────────────────────
-RW35VG ● measured covers 3.2 kW  max 5.1 kW  COP 2.9  1.8 c/kWh │ FD25VA  max 2.5 kW  COP 2.1  2.4 c/kWh
+RW35VG ● adjusted COP covers 3.2 kW  max 5.1 kW  COP 2.9  1.8 c/kWh │ FD25VA  max 2.5 kW  COP 2.1  2.4 c/kWh
 Resistive backup  max 9.0 kW  COP 1.0  9.2 c/kWh                │ Sauna  not dispatchable  14.5 c/kWh
 ────────────────────────────────────────────────────────────────────────────────────
 Wood stove                                                    below operating limit
@@ -40,14 +40,12 @@ Wood stove                                                    below operating li
 - **mix *X.X* c/kWh** — the blended cost across all allocated sources — shows
   next to the pill when `blended_cost_c_per_kwh` is present, and opens the
   main (cheapest-source) sensor's more-info.
-- Rows sit in a **responsive CSS grid** (`repeat(auto-fill, minmax(330px,
-  1fr))`): two columns once the card is wide enough for two 330px cells,
-  one on a narrow card. The grid fills row-major, so the ranking still reads
-  cheapest-first left-to-right, top-to-bottom (1 2 / 3 4 / 5 6 …), not
-  column-by-column.
-- Each row shows, in order: name, a small pulsing dot when `active`, a
-  **measured** chip when `measured_blend` is true (its cost came from a live
-  measured blend, not the static curve), a green **covers *X.X* kW** chip
+- Rows sit in a **responsive CSS grid**. A narrow card has one column that
+  fits its width. Wider cards fit multiple columns with a 330 px minimum.
+  The ranking reads cheapest-first, left to right and top to bottom.
+- Each row shows its name, a small pulsing dot when `heating` confirms
+  current heat delivery, an **adjusted COP** chip when `measured_blend` is
+  true, a green **covers *X.X* kW** chip
   when `allocated_kw > 0` (this **replaced** the old allocation progress
   bar — a chip reads better in a two-column grid than a thin bar ever did),
   the dispatchable **max *X.X* kW** capacity (or a muted *italic* **not
@@ -83,17 +81,14 @@ any card size, on any screen.
 - A solid, primary-coloured vertical line at the left edge of the plot marks
   **"now HH:MM"** (the wall clock), so the timeline's origin is never
   ambiguous.
-- Cost polylines run for every source, scaled to the slots shown (outliers
-  beyond `p95 × 1.3` are clamped so one spike doesn't flatten the rest of the
-  chart). **Static sources** (wood, sauna) have a flat, time-invariant cost
-  and simply draw as flat lines alongside the dynamic ones.
-- The bottom band is coloured per slot by whichever source is cheapest there
-  (including a static source, if its known flat cost and nonzero capacity
-  beat everything else). A slot flagged **`partial`** — a heat pump the
-  weather forecast can't reach yet, so its cost there is unknown rather than
-  merely high — draws in the neutral divider colour, the same as a slot with
-  no cheapest source at all: an honest "don't know", not a colour that looks
-  like a real answer.
+- Each source's line spans the full duration of every priced interval,
+  including the final slot. A price gap breaks the line. The scale uses the
+  slots shown and clamps positive outliers above `p95 × 1.3`. Static sources
+  such as wood have a flat cost.
+- The bottom band is coloured per slot by the cheapest source with known cost
+  and nonzero capacity. When the cost of a heat pump is unknown because the
+  temperature forecast is missing, a **`partial`** slot shows the neutral
+  divider colour. A slot with no cheapest source uses the same colour.
 - Slots beyond the integration's real price data (`estimated: true`) get a
   hatched overlay on the band and dashed line segments; a dotted vertical
   marker plus a small **≈ estimate** label marks where that boundary falls.
@@ -103,9 +98,10 @@ any card size, on any screen.
 - The **readout** below the strip follows the pointer on hover, updating
   live; tapping (or clicking) the strip **pins** it to that slot — tap the
   pinned slot again to unpin and hand control back to hover. It shows the
-  slot's local time range, then each source's cost ascending (`name: X.X
-  c`), and appends `(estimated)` and/or `heat-pump cost unknown (no
-  temperature forecast)` when applicable.
+  slot's local time range, each known cost in ascending order, and any sources
+  known to be unavailable for that interval. Estimated prices and missing
+  temperature forecasts are marked separately. Hovering over a price gap
+  clears the unpinned readout.
 - A **legend** below lists every known source as a coloured, clickable chip
   (colours are assigned once per source and kept for the life of the card,
   so they don't shuffle as the ranking re-sorts); the currently-cheapest
@@ -179,28 +175,33 @@ the card never parses a name or subentry id into a guessed entity id.
   (array of `{name, subentry_id, reason, entity_id}` — `subentry_id` keys the
   source's colour and its forecast-legend chip, which an excluded source can
   still have), `demand_kw`, `demand_covered`,
-  `shortfall_kw`, `blended_cost_c_per_kwh`, `demand_entity_id` (the
+  `shortfall_kw`, `blended_cost_c_per_kwh`, `forecast_entity_id` (the same
+  hub's forecast sensor), `demand_entity_id` (the
   heating-demand sensor, for the demand pill's more-info), `shadow` (the optional whole-house model snapshot) and `shadow_entity_id` (resolved estimated requirement sensor). The shadow pill shows total and remaining kW separately; unknown remaining heat stays unknown. `shadow.active` is false until independent calibration and chronological validation pass. The snapshot also exposes `expected_delivery_kw`, quality reasons, source provenance, airflow bounds, and validation evidence.
 - **Forecast sensor** (`forecast_entity`) — attributes: `slots` (array of
   `{start, end, costs: {subentry_id: cost_c_per_kwh|null}, cheapest,
   estimated, partial}`), `names` (`{subentry_id: display_name}`),
   `horizon_end`, `has_tomorrow`. `costs` may include static-source ids
   (wood, sauna) alongside dynamic ones — their cost is constant across
-  slots — and `cheapest` may name a static source when its flat cost and
-  nonzero capacity beat every dynamic source that slot. `partial` is true
-  when a source that has forecast slots elsewhere is missing from this one
-  (its cost there is unknown, not merely absent from the comparison).
+  slots and `cheapest` can name a static source. `partial` is true when a
+  configured heat pump is missing a temperature forecast for the slot,
+  including when a provider supplies no usable temperature forecast at all.
+  The cost map omits the pump in that case. An explicit `null` marks a known
+  unavailable cost, for example when the temperature is below the pump's
+  operating limit.
 
 Both sensors' attributes are rebuilt by the integration every minute, and
 HA hands the card a new `hass` object on *any* state change in the house.
-The card therefore caches the discovered entity ids (re-scanning
-`hass.states` only when a cached id disappears), re-renders only when the
-two sensors' state objects change identity (HA replaces the object on every
-update, so a reference comparison is exact and O(1)), keeps its `<style>` in
-a persistent element and swaps only the content container, restores
-keyboard focus to the same `data-more-info` element after a re-render, and
-re-resolves a pinned forecast slot by its `start` so the readout always
-shows the current costs rather than a snapshot from when it was tapped.
+The card keeps the source label and cost together and puts COP adjustment
+and allocation badges on a separate line. Its light-DOM styles are scoped
+to the card element.
+
+The card caches discovered entity IDs while they exist. The Now view watches
+the ranking sensor. The Forecast view also checks the forecast sensor, plot
+width and current minute. It parses slot times once per forecast payload and
+updates only the readout text on hover or pin, without rebuilding the plot.
+Keyboard focus follows the same action after a redraw, and a pinned slot
+follows its start time through forecast updates.
 
 This contract is defined and owned by the integration's sensor platform, not
 by the card — if a field is renamed there, update

@@ -60,7 +60,12 @@ is measured, but delivered heat obtained by multiplying by COP is **modelled**.
 The entity attribute called `measured_cop` is a curve reconciled against electric
 energy; without an independent heat meter it does not measure thermal output.
 `delivered_power_entity` can provide an independent delivered-heat measurement
-when such a meter actually exists.
+when such a meter actually exists. That reading takes precedence over the
+electrical proxy or fuel estimate in the daily total. Electricity is tracked
+separately. Each source's power ceiling applies to all of its branches
+combined. An inherited meter shared with an explicit override makes both
+sources ineligible. A change in pump activity within the sampling interval
+leaves that interval unverified for the profile.
 
 Fuel timers, sauna-ready events and temperature-rise indicators identify activity;
 they do not independently quantify delivered house heat. Unmetered radiators,

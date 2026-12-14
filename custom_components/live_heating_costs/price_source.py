@@ -12,7 +12,7 @@ isolation. The thin ``slots_from_state`` wrapper adapts an HA ``State``.
 
 Supported attribute layouts (auto-detected, in order):
 
-* combined buy+sell items under ``data_today`` / ``data_tomorrow``
+* combined buy+sell items under ``data_yesterday`` / ``data_today`` / ``data_tomorrow``
   (the user's day-ahead template: ``{start, end, buy, sell}``);
 * split today/tomorrow lists: ``raw_today``/``raw_tomorrow`` (Nord Pool),
   ``prices_today``/``prices_tomorrow``, ``today_interval_prices``/…;
@@ -127,7 +127,11 @@ def detect_format(attributes: dict) -> FormatSpec:
     tomorrow_attr: str | None = None
 
     for today, tomorrow in _SPLIT_ATTR_PAIRS:
-        if today in attributes:
+        if (
+            today in attributes
+            or tomorrow in attributes
+            or today.replace("today", "yesterday") in attributes
+        ):
             today_attr, tomorrow_attr = today, tomorrow
             break
     if today_attr is None:
@@ -137,13 +141,7 @@ def detect_format(attributes: dict) -> FormatSpec:
     if today_attr is None:
         raise PriceFormatError("no recognised forecast attribute found")
 
-    sample = attributes.get(today_attr) or []
-    if not isinstance(sample, list):
-        raise PriceFormatError(f"attribute {today_attr!r} is not a list of dicts")
-    # Tomorrow counts too: right after midnight some integrations briefly
-    # publish an empty today list next to a full tomorrow one.
-    if tomorrow_attr and isinstance(attributes.get(tomorrow_attr), list):
-        sample = sample + attributes[tomorrow_attr]
+    sample = _price_rows(attributes, today_attr, tomorrow_attr)
     if not sample:
         raise PriceFormatError(f"attribute {today_attr!r} is not a list of dicts")
 
@@ -214,7 +212,7 @@ def _finite_or_none(value: object) -> float | None:
         return None
     try:
         number = float(value)  # type: ignore[arg-type]
-    except (TypeError, ValueError):
+    except (TypeError, ValueError, OverflowError):
         return None
     return number if math.isfinite(number) else None
 
@@ -237,17 +235,18 @@ def _parse_rows(
             continue
         try:
             start = _parse_dt(item[spec.start_key])
-        except (PriceFormatError, TypeError, ValueError):
+        except (TypeError, ValueError, OverflowError):
             continue
         # An unpriced row is kept (buy None) so its start still bounds the
         # previous slot; normalize() drops it only after ends are inferred.
         # Skipping it here would stretch 00:00's price over the unknown 01:00.
         buy = _finite_or_none(item.get(spec.buy_key))
         end: datetime | None = None
-        if spec.end_key and item.get(spec.end_key) is not None:
+        end_key = spec.end_key or _first_present(_END_KEYS, item)
+        if end_key and item.get(end_key) is not None:
             try:
-                end = _parse_dt(item[spec.end_key])
-            except (PriceFormatError, TypeError, ValueError):
+                end = _parse_dt(item[end_key])
+            except (TypeError, ValueError, OverflowError):
                 end = None
             if end is not None and end <= start:
                 continue
@@ -267,6 +266,18 @@ def _as_list(value: object) -> list[object]:
     # A non-list attribute (``None`` before tomorrow's prices publish, or a
     # string) contributes nothing rather than being iterated character-wise.
     return list(value) if isinstance(value, list | tuple) else []
+
+
+def _price_rows(attributes: dict, today: str, tomorrow: str | None) -> list[object]:
+    """Include the previous market day, giving newer lists priority on overlaps."""
+    rows = _as_list(attributes.get(today))
+    if tomorrow and tomorrow != today:
+        rows.extend(_as_list(attributes.get(tomorrow)))
+        # A market midnight can be later than local midnight. The caller
+        # trims expired intervals only after UTC conversion and deduplication.
+        if "today" in today:
+            rows.extend(_as_list(attributes.get(today.replace("today", "yesterday"))))
+    return rows
 
 
 def normalize(
@@ -291,9 +302,7 @@ def normalize(
     try:
         spec = spec or detect_format(attributes)
         scale = spec.key_scale if spec.key_scale is not None else unit_scale_factor
-        raw = _as_list(attributes.get(spec.today_attr))
-        if spec.tomorrow_attr and spec.tomorrow_attr != spec.today_attr:
-            raw += _as_list(attributes.get(spec.tomorrow_attr))
+        raw = _price_rows(attributes, spec.today_attr, spec.tomorrow_attr)
 
         rows = _parse_rows(raw, spec, scale)
         if raw and not any(r[2] is not None for r in rows):
@@ -321,7 +330,7 @@ def normalize(
         return slots
     except PriceFormatError:
         raise
-    except (TypeError, KeyError, ValueError, AttributeError, IndexError) as err:
+    except (TypeError, KeyError, ValueError, AttributeError, IndexError, OverflowError) as err:
         raise PriceFormatError(f"could not parse price forecast: {err}") from err
 
 

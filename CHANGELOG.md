@@ -1,5 +1,16 @@
 # Changelog
 
+## 0.6.0 — 2026-12-14
+
+- Keep early local price slots across market-day boundaries. Mark missing weather projections as partial and show real gaps in the chart.
+- Use current power and HVAC action for heating indicators. Account for standby and defrost once when estimating delivered heat.
+- Prevent duplicate fuel events on reconnect, handle midnight correctly and reject ambiguous manual entries.
+- Check meter coverage, shared meters and combined branch limits. Prefer independent heat readings and expose the last accepted learning date and reasons for rejected days.
+- Reuse unchanged calibration records, move storage work off the Home Assistant event loop and avoid redundant refreshes from high-frequency readings.
+- Keep source names visible on narrow cards, preserve keyboard focus and update forecast readouts without redrawing the plot.
+
+Existing entity IDs, stored learning history and advisory-only operation are preserved. No configuration migration is required. After installing, restart Home Assistant and reload any open dashboards to pick up the card.
+
 ## 0.5.1 — 2026-11-11
 
 - Add a redesigned integration icon with bundled 256 px and 512 px PNGs for

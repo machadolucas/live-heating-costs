@@ -94,6 +94,8 @@ def _inputs(row, fabric_fraction: float):
     fabric = row.fabric_heat_kwh if row.fabric_heat_kwh is not None else total * fabric_fraction
     if fabric > total + 1e-9:
         raise ValueError("fabric heat exceeds total interval heat")
+    # Fabric and measured/modelled totals can be summed in different orders.
+    fabric = min(fabric, total)
     return thermal.ThermalInputs(
         row.outdoor_c,
         (total - fabric) * 12,

@@ -27,7 +27,7 @@ from homeassistant.const import UnitOfEnergy, UnitOfTemperature
 from homeassistant.core import HomeAssistant
 from homeassistant.util import dt as dt_util
 
-from . import ua_learner
+from . import models, ua_learner
 from .const import BACKFILL_MIN_TEMP_HOURS, DEMAND_MODE_INTERNAL, SAVE_DELAY_S
 from .models import CurveSourceConfig, DynamicFixedConfig
 from .telemetry import validate_counter_delta
@@ -140,6 +140,9 @@ async def async_backfill(hass: HomeAssistant, coordinator) -> int:
     }
     if not metered_sources:
         return 0
+    if models.conflicting_sources(models.source_meters(metered_sources, {}), {}):
+        _LOGGER.warning("Skipping UA backfill because sources share an electricity meter")
+        return 0
 
     # Whole local days only: ``end`` is today's local midnight (today is
     # still being accumulated live), ``start`` the local midnight N days back
@@ -180,12 +183,15 @@ async def async_backfill(hass: HomeAssistant, coordinator) -> int:
     degree_hours_by_day: dict[str, float] = defaultdict(float)
     temp_sum_by_day: dict[str, float] = defaultdict(float)
     temp_n_by_day: dict[str, int] = defaultdict(int)
+    seen_hours = set()
     for row in temp_stats.get(coordinator._outdoor_temp_entity, []):
         mean = row.get("mean")
-        if mean is None:
+        if mean is None or not PLAUSIBLE_TEMP_RANGE_C[0] <= mean <= PLAUSIBLE_TEMP_RANGE_C[1]:
             continue
-        if not start <= _row_start(row["start"]) < end:
+        at = _row_start(row["start"])
+        if not start <= at < end or at in seen_hours:
             continue  # defensive: only whole days inside the queried window
+        seen_hours.add(at)
         day = _day_key(row["start"])
         degree_hours_by_day[day] += max(base_temp - mean, 0.0)
         temp_sum_by_day[day] += mean
@@ -193,23 +199,30 @@ async def async_backfill(hass: HomeAssistant, coordinator) -> int:
 
     delivered_by_day: dict[str, float] = defaultdict(float)
     electricity_by_day: dict[str, float] = defaultdict(float)
-    for cfg in metered_sources.values():
+    observed: dict[str, set[str]] = defaultdict(set)
+    for sid, cfg in metered_sources.items():
         for row in energy_stats.get(cfg.energy_entity, []):
             change = row.get("change")
-            if change is None or change < 0:
+            if change is None or not math.isfinite(change) or change < 0:
                 continue
             if not start <= _row_start(row["start"]) < end:
                 continue
             day = _day_key(row["start"])
-            electricity_by_day[day] += change
-            if isinstance(cfg, DynamicFixedConfig):
-                delivered_by_day[day] += change * cfg.cop
+            if sid in observed[day]:
                 continue
-            n = temp_n_by_day.get(day, 0)
-            if n == 0:
-                continue  # no temperature that day -> can't model a COP
-            mean_temp = temp_sum_by_day[day] / n
-            delivered_by_day[day] += change * cfg.cop_curve.value_at(mean_temp)
+            if isinstance(cfg, DynamicFixedConfig):
+                cop = cfg.cop
+            else:
+                n = temp_n_by_day.get(day, 0)
+                if n == 0:
+                    continue
+                mean_temp = temp_sum_by_day[day] / n
+                if mean_temp < cfg.operating_limit_c:
+                    continue
+                cop = min(cfg.max_cop, max(cfg.min_cop, cfg.cop_curve.value_at(mean_temp)))
+            observed[day].add(sid)
+            electricity_by_day[day] += change
+            delivered_by_day[day] += change * cop
 
     state = coordinator.ua_state
     ingested = 0
@@ -228,6 +241,9 @@ async def async_backfill(hass: HomeAssistant, coordinator) -> int:
             # Same DST-aware gate as a live day: 22 hourly means is plenty for
             # a 24 h day but only 88 % of the 25 h autumn day.
             coverage=min(1.0, temp_n_by_day[day] * 3600.0 / local_day_length_s(day)),
+            incomplete_sources=tuple(
+                cfg.name for sid, cfg in metered_sources.items() if sid not in observed[day]
+            ),
         )
         state = ua_learner.ingest(state, row)
         ingested += 1
@@ -248,15 +264,10 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
     rows visible but ineligible; this history never certifies shadow readiness.
     """
     mappings = shadow_config.get("sources", {})
-    source_meters = {}
-    for sid, cfg in coordinator.sources.items():
-        if isinstance(cfg, CurveSourceConfig | DynamicFixedConfig):
-            source_meters[sid] = mappings.get(sid, {}).get("energy_entities") or (
-                [cfg.energy_entity] if cfg.energy_entity else []
-            )
-        else:
-            # Activity timers/events cannot certify historical delivered heat.
-            source_meters[sid] = []
+    source_meters = models.source_meters(coordinator.sources, mappings)
+    for sid in coordinator.sources:
+        # Activity timers and instantaneous power are not historical heat totals.
+        source_meters.setdefault(sid, ())
     all_meters = [eid for meters in source_meters.values() for eid in meters]
     ids = set(all_meters)
     if len(all_meters) != len(ids):
@@ -352,11 +363,14 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
             continue
         length = local_day_length_s(day)
         # A missing energy hour is an unknown heat subtotal, never a full day.
-        complete_heat = all(
-            source_meters[sid] and len(covered[sid][day]) * 3600 == length
-            for sid in coordinator.sources
+        incomplete = tuple(
+            cfg.name
+            for sid, cfg in coordinator.sources.items()
+            if not source_meters[sid]
+            or len(covered[sid][day]) * 3600 != length
+            or mappings.get(sid, {}).get("delivered_power_entity")
         )
-        coverage = min(1.0, len(temp_hours[day]) * 3600 / length) if complete_heat else 0.0
+        coverage = min(1.0, len(temp_hours[day]) * 3600 / length)
         row = ua_learner.make_row(
             date=day,
             degree_hours=degree_hours[day],
@@ -365,6 +379,7 @@ async def _async_backfill_strict(hass: HomeAssistant, coordinator, shadow_config
             wood_kwh=0,
             backfilled=True,
             coverage=coverage,
+            incomplete_sources=incomplete,
         )
         state = ua_learner.ingest(state, row)
         ingested += 1

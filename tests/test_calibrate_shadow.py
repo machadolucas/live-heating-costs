@@ -77,6 +77,15 @@ def test_missing_gain_or_heat_never_fabricated_zero_and_partition_checked():
         offline._inputs(sample(T0, fabric_heat_kwh=1), 0)
 
 
+def test_separately_summed_fabric_heat_can_round_just_above_total():
+    row = sample(
+        T0, measured_heat_kwh=0.13, modelled_heat_kwh=0.12, fabric_heat_kwh=0.25000000000000006
+    )
+    inputs = offline._inputs(row, 0)
+    assert inputs.heat_kw == 0
+    assert inputs.fabric_heat_kw == 3
+
+
 def test_grid_selects_training_candidate_never_marks_ready(rows):
     report = offline.fit(rows, PARAMS, envelope_values=(0.1, 0.14), fabric_values=(10,))
     assert report["candidate_parameters"]["envelope_kw_per_c"] == 0.14

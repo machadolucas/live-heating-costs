@@ -98,7 +98,7 @@ sensors.
 | Capacity | `sensor` | all | kW | Current dispatchable capacity (0 for a heat pump below its operating limit, or a fuel source configured with capacity 0 — the card shows these as "not dispatchable"). |
 | COP | `sensor` | curve, dynamic_fixed | — | Current (blended) COP. Never a silent fallback to 1.0. |
 | Cost forecast | `sensor` | curve, dynamic_fixed | c/kWh | Next slot's projected cost; the `forecast` attribute carries the full 24–48 h series. |
-| Heating | `binary_sensor` | curve | — | On while this pump is actively delivering heat (excludes idle and pure defrost). |
+| Heating | `binary_sensor` | curve | — | Uses the current HVAC action and power. Idle, defrost and standby draw keep it off. Without either input the state is unknown. |
 | Active | `binary_sensor` | static, if activity detection is enabled | — | On while the wood/fuel source is detected active. |
 | Fuel price | `number` | static | €/unit | Editable per-unit fuel price; overrides the configured default and persists across restarts. |
 
@@ -121,7 +121,7 @@ is a proper time integral of `max(base_temp − outdoor_temp, 0)` and `UA`
 - **Seed**: `UA` starts at a configured prior — the default, **140 W/°C**,
   reproduces the legacy hand-tuned heating-demand constant it replaces.
 - **Learning**: once a day (at local midnight — or, if HA was down across
-  it, as soon as it's back), the day's actual delivered heat
+  it, as soon as it's back), the day's estimated delivered heat
   (Σ heat-pump `energy × COP` + resistive kWh + logged/estimated wood) and
   degree-hours are folded into an EWMA of the `delivered_kwh / degree_hours`
   ratio — α 0.15 for live days, a slower α 0.05 for backfilled ones, so bulk
@@ -135,13 +135,17 @@ is a proper time integral of `max(base_temp − outdoor_temp, 0)` and `UA`
   producing a wild ratio — and its outdoor temperature was known for at
   least 90 % of the day (heat keeps counting through a sensor outage while
   degree-hours stall). Energy spent while HA itself was down is never
-  credited. Non-quality days are still stored and shown.
+  credited across long sampling gaps. Metered sources also need 90% heat
+  coverage. With a thermal profile, this applies to every source. The UA
+  sensor shows `last_quality_date`, sources with no heat observations today
+  (`unobserved_heat_sources_today`), and the most recent day's
+  `quality_reasons` and `incomplete_sources` in `last_row`. Days recorded by
+  older versions may lack rejection details.
 - **Backfill**: on first setup (only once — a reload never double-imports),
   up to `backfill_days` (default 60) of recorder history for metered sources
   is replayed through the same learner, so the model doesn't start cold.
-- **Shadow accuracy**: each day's prediction is scored against what actually
-  happened, producing a rolling MAE (kWh) you can watch to judge whether the
-  model is actually tracking the house — before deciding to trust it further.
+- Only new live days that pass the quality checks update the rolling mean
+  absolute error in kWh. A partial heat total would distort the comparison.
 - **Wood keeps the learner honest**: a wood stove has no recorder-visible
   energy counter, so its delivered heat only reaches the day accumulator (and
   therefore the UA learner) via its activity-detection entity (duration or
@@ -155,7 +159,8 @@ cost, plus a combined hub view:
 
 - **Day-ahead prices**: 15-minute slots parsed from the configured day-ahead
   price entity (Nord Pool, ENTSO-e, or a compatible template — auto-detected
-  format).
+  format). When a market day starts after local midnight, the previous
+  day's array can supply the first slots. Today's data wins on overlap.
 - **Weather-driven COP**: hourly forecast temperatures (from the configured
   weather entity, cached 30 min) are linearly interpolated to each slot's
   midpoint and run through the same COP(T)/capacity(T) curve as the live
@@ -168,8 +173,9 @@ cost, plus a combined hub view:
   today + tomorrow); those slots are tagged `estimated: true` throughout, and
   a `has_tomorrow` attribute tells you honestly whether the real horizon
   actually reaches past ~12 h — no pretending an estimated slot is real data.
-- **Combined view**: the hub's forecast sensor unions every source's slots by
-  exact time boundary and marks the cheapest source per slot.
+- The combined forecast keeps each price interval. A weather outage can
+  leave a slot with no pump price, flagged `partial: true`. A known operating
+  limit rules the pump out for that slot without making the forecast partial.
 
 ## The `log_wood` service
 
@@ -193,7 +199,11 @@ data:
   units: 0.05 # e.g. 0.05 m³ of stacked wood
 ```
 
-Specify exactly one of `energy_kwh` or `units`.
+Specify exactly one of `energy_kwh` or `units` with a finite positive value.
+When several hubs have fuel sources, provide the source title or subentry ID.
+Use an ID for duplicate titles. A source with a delivered-heat meter rejects
+manual additions. Automatic events require a real off-to-on transition, so
+reconnecting a sensor while a fire is burning does not add another burn.
 
 ## Card
 
@@ -290,10 +300,6 @@ integration's minimum Home Assistant version unchanged.
 
 ## Development
 
-Validation on 2026-11-14: 520 full-suite tests passed with 93.97% coverage;
-405 standalone pure tests passed without Home Assistant. Ruff lint and
-formatting passed. Runtime files and installed v0.5.1 are unchanged.
-
 The `uv.lock` environment is for development and tests only: Python is pinned to
 3.14.10, and Home Assistant 2026.11.1 is selected by an explicit uv override because
 pytest-homeassistant-custom-component 0.13.375 declares HA 2026.10.4. The integration's
@@ -305,6 +311,7 @@ called.
 ```bash
 uv sync --locked
 uv run pytest
+node --test tests/test_card.mjs
 uv run ruff check . && uv run ruff format --check .
 ```
 

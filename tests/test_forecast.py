@@ -511,11 +511,11 @@ def test_combined_slots_partial_flags_a_missing_source():
     assert result[1]["cheapest"] == "pump"
 
 
-def test_combined_slots_empty_source_list_does_not_make_slots_partial():
+def test_combined_slots_total_weather_loss_keeps_comparisons_partial():
     t = [NOW + timedelta(minutes=15 * i) for i in range(3)]
     result = combined_slots({"resistive": _two_slot_pump(t), "pump": []})
 
-    assert all(item["partial"] is False for item in result)
+    assert all(item["partial"] is True for item in result)
 
 
 # --------------------------------------------------------------------------- #

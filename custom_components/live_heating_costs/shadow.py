@@ -11,10 +11,25 @@ import math
 from dataclasses import asdict, replace
 from datetime import datetime, timedelta
 
-from . import allocation, calibration, thermal, ventilation
+from . import allocation, blend, calibration, models, thermal, ventilation
 from .models import CurveSourceConfig, DynamicFixedConfig, StaticSourceConfig
 from .shadow_config import CONF_SHADOW, entity_ids, fingerprint, validate_config
 from .telemetry import validate_counter_delta
+
+
+def _encoded_rows(previous, encoded, rows):
+    """Reuse the retained prefix of immutable rows across a rolling append.
+
+    Never mutate the lists owned by a pending Store write. A target edit can
+    clear scores, and a gap can prune more than one expired row at once.
+    """
+    if rows is previous:
+        return encoded
+    if rows and len(rows) <= len(previous) + 1:
+        offset = len(previous) - len(rows) + 1
+        if rows[:-1] == previous[offset:]:
+            return [*encoded[offset:], rows[-1].to_dict()]
+    return [row.to_dict() for row in rows]
 
 
 class ShadowModel:
@@ -25,8 +40,33 @@ class ShadowModel:
     def __init__(self, coordinator):
         self.coordinator = coordinator
         self.config = validate_config(coordinator.config_entry.data.get(CONF_SHADOW))
+        mappings = {sid: self.config.get("sources", {}).get(sid, {}) for sid in coordinator.sources}
+        self.meters = models.source_meters(coordinator.sources, mappings)
+        self.conflicting_sources = models.conflicting_sources(self.meters, mappings)
         self.target_c = self.config.get("target_c", 21.0)
         self.signature = fingerprint(self.config)
+        # A profile can inherit source meters, COP curves and outdoor inputs
+        # from the hub. Price edits and display names do not affect that fit.
+        inputs = {}
+        for sid, source in coordinator.sources.items():
+            params = asdict(source)
+            params.pop("name", None)
+            params.pop("price_per_unit_eur", None)
+            inputs[sid] = params
+        self.input_signature = fingerprint(
+            {
+                "sources": inputs,
+                "hub": {
+                    k: coordinator.config_entry.data.get(k)
+                    for k in (
+                        "outdoor_temp_entity",
+                        "weather_entity",
+                        "base_temp",
+                        "ua_seed_w_per_c",
+                    )
+                },
+            }
+        )
         self.state = None
         self.last_tick = None
         self.last_inputs = None
@@ -35,9 +75,10 @@ class ShadowModel:
         self.calibration = calibration.CalibrationState()
         self.interval = []
         self.last_bucket = None
-        self._serialized_state = None
-        self._serialized_calibration = {}
-        self._validation_key = None
+        self._serialized_state = self.calibration
+        self._serialized_calibration = self.calibration.to_dict()
+        self._validation_state = None
+        self._validation_flags = None
         self._validation_value = {}
         self.result = {"status": "disabled", "total_kw": None, "remaining_kw": None}
 
@@ -45,12 +86,37 @@ class ShadowModel:
     def watched(self):
         return entity_ids(self.config)
 
+    @property
+    def allocation_entities(self):
+        """Inputs that can change allocations between minute samples."""
+        return {
+            eid
+            for eid in (
+                self.config.get("local_demand_entity"),
+                *(
+                    s.get("delivered_local_power_entity")
+                    for s in self.config.get("sources", {}).values()
+                ),
+            )
+            if eid
+        }
+
+    def has_heat_meter(self, sid):
+        return bool(self.config.get("sources", {}).get(sid, {}).get("delivered_power_entity"))
+
     def set_target(self, value):
         if not math.isfinite(value) or not 5 <= value <= 30:
             raise ValueError("comfort target must be 5–30 °C")
         if value != self.target_c:
             self.calibration = replace(self.calibration, pending=(), scores=())
-            self.result.update(active=False, total_kw=None, remaining_kw=None, target_c=value)
+            self.result = {
+                "status": "awaiting_sample" if self.config else "disabled",
+                "active": False,
+                "total_kw": None,
+                "remaining_kw": None,
+                "target_c": value,
+            }
+            self.result["validation"] = self.validation()
         self.target_c = value
 
     def restore(self, data):
@@ -61,23 +127,39 @@ class ShadowModel:
         target = data.get("target_c", self.target_c)
         if isinstance(target, (int, float)) and math.isfinite(target) and 5 <= target <= 30:
             self.target_c = target
+        # Older stores only fingerprinted the profile. Adopt its history on
+        # upgrade and pin the effective inputs on the next save.
+        if data.get("input_signature", self.input_signature) != self.input_signature:
+            return
         # Never bridge an outage with old meter readings or pending predictions.
         try:
             self.calibration = replace(
                 calibration.CalibrationState.from_dict(data.get("calibration", {})), pending=()
             )
-        except (ValueError, TypeError, KeyError):
+        except (ValueError, TypeError, KeyError, AttributeError, OverflowError):
             self.calibration = calibration.CalibrationState()
+        self.to_dict()  # prime the row cache in the startup executor job
 
     def to_dict(self):
         # The immutable calibration changes at five-minute boundaries, not on
         # each source/state update. Avoid rebuilding 90 days of rows every tick.
         if self._serialized_state is not self.calibration:
+            previous = self._serialized_state
+            encoded = self._serialized_calibration
+            self._serialized_calibration = {
+                "features": _encoded_rows(
+                    previous.features, encoded["features"], self.calibration.features
+                ),
+                "pending": [row.to_dict() for row in self.calibration.pending],
+                "scores": _encoded_rows(
+                    previous.scores, encoded["scores"], self.calibration.scores
+                ),
+            }
             self._serialized_state = self.calibration
-            self._serialized_calibration = self.calibration.to_dict()
         return {
             "version": self.VERSION,
             "signature": self.signature,
+            "input_signature": self.input_signature,
             "target_c": self.target_c,
             "calibration": self._serialized_calibration,
         }
@@ -145,11 +227,16 @@ class ShadowModel:
         rows = {}
         for sid, cfg in self.coordinator.sources.items():
             mapping = self.config.get("sources", {}).get(sid, {})
-            meters = mapping.get("energy_entities") or (
-                [cfg.energy_entity]
-                if isinstance(cfg, (CurveSourceConfig, DynamicFixedConfig)) and cfg.energy_entity
-                else []
-            )
+            meters = self.meters.get(sid, ())
+            if sid in self.conflicting_sources:
+                rows[sid] = {
+                    "heat_kw": None,
+                    "electric_kwh": None,
+                    "provenance": "modelled",
+                    "reasons": ["duplicate_meter"],
+                    "response_minutes": mapping.get("response_minutes", 0),
+                }
+                continue
             reasons, deltas = [], []
             for eid in meters:
                 current = self._value(eid, "energy", now)
@@ -169,6 +256,19 @@ class ShadowModel:
                     deltas.append(check.delta_kwh)
             elapsed = (now - self.last_tick).total_seconds() if self.last_tick else 0
             electric = sum(deltas) if meters and not reasons else None
+            if electric is not None and len(meters) > 1 and self.last_tick is not None:
+                # The limit describes the entire source, not each branch.
+                check = validate_counter_delta(
+                    0,
+                    electric,
+                    self.last_tick,
+                    now,
+                    mapping.get("max_electric_kw", 20),
+                    maximum_gap_s=180,
+                )
+                if not check.valid:
+                    reasons.append(f"source:{check.reason}")
+                    electric = None
             heat, provenance = None, "modelled"
             if isinstance(cfg, StaticSourceConfig):
                 electric = 0.0  # Fuel sources consume no metered heating electricity.
@@ -184,27 +284,41 @@ class ShadowModel:
             elif electric is not None and elapsed > 0:
                 snap = snapshots.get(sid)
                 cop = snap.cop if snap else None
-                if cop is not None and cop > 0:
+                if isinstance(cfg, CurveSourceConfig):
+                    samples = self.coordinator._samples.get(sid, ())
+                    current = (
+                        blend.heating_now(
+                            samples[-1].hvac_action, samples[-1].power_w, cfg.standby_w
+                        )
+                        if samples
+                        else None
+                    )
+                    prior = (
+                        blend.heating_now(
+                            samples[-2].hvac_action, samples[-2].power_w, cfg.standby_w
+                        )
+                        if len(samples) > 1
+                        else None
+                    )
+                    if current is None or prior is None or current != prior:
+                        cop = None
+                        reasons.append("pump_state_transition")
+                    else:
+                        # The rolling COP already discounts standby and defrost.
+                        # Apply those losses just once when integrating heat.
+                        cop = blend.interval_cop(
+                            samples,
+                            cfg.cop_curve.value_at,
+                            cfg.standby_w,
+                            cfg.operating_limit_c,
+                            cfg.min_cop,
+                            cfg.max_cop,
+                        )
+                if cop is not None and cop >= 0:
                     heat = electric * cop * 3600 / elapsed
                     if isinstance(cfg, DynamicFixedConfig) and cfg.cop == 1:
                         provenance = "measured"
-                    if isinstance(cfg, CurveSourceConfig):
-                        samples = self.coordinator._samples.get(sid)
-                        if samples:
-                            from .blend import is_producing_heat
-
-                            producing = is_producing_heat(samples[-1], cfg.standby_w)
-                            prior = (
-                                is_producing_heat(samples[-2], cfg.standby_w)
-                                if len(samples) > 1
-                                else None
-                            )
-                            if prior is None or producing != prior:
-                                heat = None
-                                reasons.append("pump_state_transition")
-                            elif not producing:
-                                heat = 0.0
-                else:
+                elif not reasons:
                     reasons.append("cop_unavailable")
             elif not meters:
                 reasons.append("energy_meter_missing")
@@ -280,13 +394,16 @@ class ShadowModel:
         if indoor.temp_c is None or outdoor is None:
             self.state = None
             self.last_inputs = None
-            self.calibration = replace(self.calibration, pending=())
+            self.interval.clear()
+            if self.calibration.pending:
+                self.calibration = replace(self.calibration, pending=())
             result["status"] = "inputs_unavailable"
         else:
             params = thermal.ThermalParameters(**self.config["parameters"])
             gap = (now - self.last_tick).total_seconds() if self.last_tick else 0
             if self.state is None or not 0 < gap <= 180 or indoor.used != self.last_members:
                 self.state = thermal.ThermalState(indoor.temp_c, indoor.temp_c)
+                self.interval.clear()
                 self.calibration = replace(self.calibration, pending=())
             elif self.last_inputs is not None:
                 evolved = thermal.advance(self.state, params, self.last_inputs, self.last_tick, now)
@@ -350,6 +467,10 @@ class ShadowModel:
 
     def refresh_allocations(self, snapshots, now):
         """Reprice current capacity without resampling counters or old heat inputs."""
+        # HA may still be displaying the previous model as state attributes.
+        # Repricing must never mutate that published snapshot in place.
+        if self.result.get("active"):
+            self.result = {**self.result, "quality_reasons": list(self.result["quality_reasons"])}
         result = self.result
         local = self._value(self.config.get("local_demand_entity"), "power", now)
         local = local / 1000 if local is not None and local >= 0 else None
@@ -383,7 +504,8 @@ class ShadowModel:
                 result["quality_reasons"].append("local_requirement_unknown")
         if local is None or self.last_tick is None or (now - self.last_tick).total_seconds() > 180:
             result["active"] = False
-            result["status"] = "shadow"
+            if result["status"] != "inputs_unavailable":
+                result["status"] = "shadow"
 
     def _capture(self, now, indoor, heat, result, params, legacy_ua, problems):
         """Retain real five-minute energy totals, and issue forecasts before outcomes."""
@@ -449,7 +571,10 @@ class ShadowModel:
         if self.calibration.features and self.calibration.features[-1].at >= at:
             return
         self.calibration = calibration.record_feature(self.calibration, feature)
-        window = [r for r in self.calibration.features if at - timedelta(hours=1) < r.at <= at]
+        # Features are at least five minutes apart. Only the last twelve
+        # could possibly belong to the hour being scored.
+        cutoff = at - timedelta(hours=1)
+        window = [r for r in self.calibration.features[-12:] if cutoff < r.at <= at]
         valid_hour = len(window) == 12 and all(r.complete for r in window)
         heat_kwh = (
             sum((r.measured_heat_kwh or 0) + (r.modelled_heat_kwh or 0) for r in window)
@@ -497,7 +622,6 @@ class ShadowModel:
                 self.signature,
             ),
         )
-        result["validation"] = self.validation()
 
     def validation(self):
         vent = self.result.get("ventilation") or {}
@@ -511,12 +635,12 @@ class ShadowModel:
             not in self.result.get("quality_reasons", ["heating_input_incomplete"]),
             event_coverage=self.config.get("event_coverage_reviewed", False),
         )
-        key = (id(self.calibration), flags, self.signature)
-        if key == self._validation_key:
+        if self.calibration is self._validation_state and flags == self._validation_flags:
             return self._validation_value
         result = asdict(
             calibration.readiness(self.calibration, flags, model_revision=self.signature)
         )
         result["feature_count"] = len(self.calibration.features)
-        self._validation_key, self._validation_value = key, result
+        self._validation_state = self.calibration
+        self._validation_flags, self._validation_value = flags, result
         return result

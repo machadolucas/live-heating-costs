@@ -363,3 +363,21 @@ def test_backfilled_row_for_new_date_still_learns():
     after = ingest(state, _row(2, backfilled=True))
     assert after.sample_count == 2
     assert len(after.rows) == 2
+
+
+def test_restore_last_good_day_and_exclude_duplicate_and_incomplete_errors():
+    good = _noise_free_row(1, 300)
+    state = ingest(UaState(seed=SEED), good)
+    payload = state.to_dict()
+    del payload["last_quality_date"]
+    state = UaState.from_dict(payload)
+    assert state.last_quality_date == good.date
+    partial = make_row(_iso_date(2), 300, 25, 25, 0, incomplete_sources=("Heater",))
+    for row in (good, partial):
+        state = ingest(note_prediction(state, 100), row)
+        assert state.rolling_mae_kwh is None
+        assert state.sample_count == 1
+    restored = UaState.from_dict(state.to_dict())
+    assert restored.last_quality_date == good.date
+    assert restored.rows[-1].quality_reasons == ("incomplete_heat",)
+    assert restored.rows[-1].incomplete_sources == ("Heater",)

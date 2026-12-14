@@ -8,9 +8,11 @@ separated by measured/modelled provenance rather than claiming a heat-meter trut
 from __future__ import annotations
 
 import math
+from bisect import bisect_left, bisect_right
 from collections import defaultdict
 from dataclasses import asdict, dataclass, replace
-from datetime import datetime, timedelta
+from datetime import date, datetime, timedelta
+from operator import attrgetter
 
 from .thermal import require_utc
 
@@ -64,22 +66,17 @@ class FeatureRow:
         return (
             self.valid
             and self.indoor_coverage >= 0.9
-            and all(
-                v is not None
-                for v in (
-                    self.indoor_c,
-                    self.outdoor_c,
-                    self.electric_kwh,
-                    self.measured_heat_kwh,
-                    self.modelled_heat_kwh,
-                    self.ventilation_kw,
-                    self.gains_kw,
-                )
-            )
+            and self.indoor_c is not None
+            and self.outdoor_c is not None
+            and self.electric_kwh is not None
+            and self.measured_heat_kwh is not None
+            and self.modelled_heat_kwh is not None
+            and self.ventilation_kw is not None
+            and self.gains_kw is not None
         )
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "at": self.at.isoformat(), "events": list(self.events)}
+        return {**vars(self), "at": self.at.isoformat(), "events": list(self.events)}
 
     @classmethod
     def from_dict(cls, data: dict) -> FeatureRow:
@@ -127,7 +124,7 @@ class ShadowPrediction:
 
     def to_dict(self) -> dict:
         return {
-            **asdict(self),
+            **vars(self),
             "issued_at": self.issued_at.isoformat(),
             "target_at": self.target_at.isoformat(),
         }
@@ -172,7 +169,7 @@ class ShadowScore:
             raise ValueError("score errors must be finite and nonnegative")
 
     def to_dict(self) -> dict:
-        return {**asdict(self), "target_at": self.target_at.isoformat()}
+        return {**vars(self), "target_at": self.target_at.isoformat()}
 
     @classmethod
     def from_dict(cls, data: dict) -> ShadowScore:
@@ -181,6 +178,8 @@ class ShadowScore:
 
 @dataclass(frozen=True)
 class CalibrationState:
+    """Chronologically ordered immutable histories."""
+
     features: tuple[FeatureRow, ...] = ()
     pending: tuple[ShadowPrediction, ...] = ()
     scores: tuple[ShadowScore, ...] = ()
@@ -194,27 +193,43 @@ class CalibrationState:
 
     @classmethod
     def from_dict(cls, data: dict) -> CalibrationState:
+        features = [FeatureRow.from_dict(v) for v in data.get("features", [])[-MAX_FEATURE_ROWS:]]
+        pending = [
+            ShadowPrediction.from_dict(v) for v in data.get("pending", [])[-MAX_PREDICTIONS:]
+        ]
+        scores = [ShadowScore.from_dict(v) for v in data.get("scores", [])[-MAX_PREDICTIONS:]]
         return cls(
-            tuple(FeatureRow.from_dict(v) for v in data.get("features", [])[-MAX_FEATURE_ROWS:]),
-            tuple(
-                ShadowPrediction.from_dict(v) for v in data.get("pending", [])[-MAX_PREDICTIONS:]
-            ),
-            tuple(ShadowScore.from_dict(v) for v in data.get("scores", [])[-MAX_PREDICTIONS:]),
+            tuple(sorted(features, key=attrgetter("at"))),
+            tuple(sorted(pending, key=attrgetter("issued_at"))),
+            tuple(sorted(scores, key=attrgetter("target_at"))),
         )
+
+
+def _retained(rows, since: datetime, until: datetime, limit: int, timestamp):
+    """Find retention bounds without scanning or copying an unchanged history."""
+    first = bisect_left(rows, since, key=timestamp)
+    last = bisect_right(rows, until, lo=first, key=timestamp)
+    first = max(first, last - limit)
+    return rows if first == 0 and last == len(rows) else rows[first:last]
 
 
 def prune(state: CalibrationState, now: datetime) -> CalibrationState:
     require_utc(now)
     cutoff = now - timedelta(days=RETENTION_DAYS)
-    return CalibrationState(
-        tuple(r for r in state.features if cutoff <= r.at <= now)[-MAX_FEATURE_ROWS:],
-        tuple(
-            p
-            for p in state.pending
-            if now - timedelta(hours=2) <= p.target_at and p.issued_at <= now
-        )[-MAX_PREDICTIONS:],
-        tuple(s for s in state.scores if cutoff <= s.target_at <= now)[-MAX_PREDICTIONS:],
+    features = _retained(state.features, cutoff, now, MAX_FEATURE_ROWS, attrgetter("at"))
+    # Forecasts target exactly one hour after issuance, so retaining targets up
+    # to two hours old is equivalent to retaining forecasts issued 3 hours ago.
+    pending = _retained(
+        state.pending,
+        now - timedelta(hours=3),
+        now,
+        MAX_PREDICTIONS,
+        attrgetter("issued_at"),
     )
+    scores = _retained(state.scores, cutoff, now, MAX_PREDICTIONS, attrgetter("target_at"))
+    if features is state.features and pending is state.pending and scores is state.scores:
+        return state
+    return CalibrationState(features, pending, scores)
 
 
 def record_feature(state: CalibrationState, row: FeatureRow) -> CalibrationState:
@@ -232,8 +247,6 @@ def record_prediction(state: CalibrationState, prediction: ShadowPrediction) -> 
         raise ValueError("prediction predates scored observations")
     if state.pending and prediction.issued_at <= state.pending[-1].issued_at:
         raise ValueError("predictions must be strictly chronological")
-    if any(s.target_at == prediction.target_at for s in state.scores):
-        raise ValueError("prediction target already scored")
     return prune(replace(state, pending=(*state.pending, prediction)), prediction.issued_at)
 
 
@@ -319,24 +332,29 @@ def readiness(
     for key, enabled in asdict(flags).items():
         if not enabled:
             reasons.append("uncalibrated_" + key)
-    rows_by_day: dict[str, set[int]] = defaultdict(set)
-    for row in state.features:
-        if row.complete:
-            # An interval ending at midnight belongs to the preceding day.
-            midpoint = row.at - timedelta(seconds=150)
-            rows_by_day[midpoint.date().isoformat()].add(int(row.at.timestamp() // 300))
-    scores = [s for s in state.scores if s.valid and s.model_revision == model_revision]
-    hours_by_day: dict[str, set[int]] = defaultdict(set)
-    for score in scores:
-        hours_by_day[score.target_at.date().isoformat()].add(score.target_at.hour)
-    days = {
-        d
-        for d, intervals in rows_by_day.items()
-        if len(intervals) >= math.ceil(288 * 0.9) and len(hours_by_day[d]) >= 22
-    }
+    scores = [
+        (score, score.target_at.date())
+        for score in state.scores
+        if score.valid and score.model_revision == model_revision
+    ]
+    hours_by_day: dict[date, set[int]] = defaultdict(set)
+    for score, day in scores:
+        hours_by_day[day].add(score.target_at.hour)
+    scored_days = {day for day, hours in hours_by_day.items() if len(hours) >= 22}
+    rows_by_day: dict[date, set[int]] = defaultdict(set)
+    midpoint_offset = timedelta(seconds=150)
+    if scored_days:
+        for row in state.features:
+            if row.complete:
+                # An interval ending at midnight belongs to the preceding day.
+                day = (row.at - midpoint_offset).date()
+                if day in scored_days:
+                    rows_by_day[day].add(int(row.at.timestamp() // 300))
+    minimum_intervals = math.ceil(288 * 0.9)
+    days = {day for day, intervals in rows_by_day.items() if len(intervals) >= minimum_intervals}
     if len(days) < 28:
         reasons.append("insufficient_distributed_days")
-    qualifying = [s for s in scores if s.target_at.date().isoformat() in days]
+    qualifying = [score for score, day in scores if day in days]
     means = [
         sum(getattr(s, field) for s in qualifying) / len(qualifying) if qualifying else None
         for field in ("thermal_error_c", "baseline_error_c", "persistence_error_c")
@@ -346,30 +364,20 @@ def readiness(
         reasons.append("temperature_baseline_not_improved")
     if thermal is None or persistence is None or thermal > persistence * 0.85 or persistence <= 0:
         reasons.append("temperature_persistence_not_improved")
-    energy_complete = sum(
-        all(
-            value is not None
-            for value in (
-                score.thermal_error_kwh,
-                score.baseline_error_kwh,
-                score.persistence_error_kwh,
-            )
-        )
-        for score in qualifying
-    )
+    scores_by_provenance: dict[str, list[ShadowScore]] = defaultdict(list)
+    for score in qualifying:
+        if (
+            score.thermal_error_kwh is not None
+            and score.baseline_error_kwh is not None
+            and score.persistence_error_kwh is not None
+        ):
+            scores_by_provenance[score.provenance].append(score)
+    energy_complete = sum(len(group) for group in scores_by_provenance.values())
     if not qualifying or energy_complete / len(qualifying) < 0.9:
         reasons.append("insufficient_energy_coverage")
     energy: dict[str, dict[str, float | int]] = {}
     for provenance in ("measured", "modelled", "mixed"):
-        group = [
-            s
-            for s in qualifying
-            if s.provenance == provenance
-            and all(
-                v is not None
-                for v in (s.thermal_error_kwh, s.baseline_error_kwh, s.persistence_error_kwh)
-            )
-        ]
+        group = scores_by_provenance.get(provenance)
         if not group:
             continue
         metrics = {

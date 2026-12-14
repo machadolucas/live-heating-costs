@@ -170,6 +170,33 @@ def build_source_forecast(
     a downstream card can show a rougher-but-present forecast beyond the
     day-ahead horizon.
     """
+    return project_source(
+        forecast_grid(price_slots, est_price_slots, temps, now, horizon_h),
+        cop_at=cop_at,
+        capacity_at=capacity_at,
+        fixed_cop=fixed_cop,
+        fixed_capacity_kw=fixed_capacity_kw,
+        operating_limit_c=operating_limit_c,
+        min_cop=min_cop,
+        max_cop=max_cop,
+    )
+
+
+@dataclass(frozen=True)
+class ProjectionSlot:
+    price: ForecastSlot
+    estimated: bool
+    temp_c: float | None
+
+
+def forecast_grid(
+    price_slots: Sequence[ForecastSlot],
+    est_price_slots: Sequence[ForecastSlot],
+    temps: Sequence[TempPoint],
+    now: datetime,
+    horizon_h: int,
+) -> list[ProjectionSlot]:
+    """Build the common timeline once, including prices beyond weather coverage."""
     _require_aware(now, "now")
     horizon_end = now + timedelta(hours=horizon_h)
 
@@ -185,16 +212,35 @@ def build_source_forecast(
     tagged: list[tuple[ForecastSlot, bool]] = [(s, False) for s in real] + [(s, True) for s in est]
     tagged.sort(key=lambda pair: pair[0].start)
 
+    series = _SortedTemps.of(temps)
+    grid = []
+    for slot, estimated in tagged:
+        eval_start = max(slot.start, now)
+        midpoint = eval_start + (slot.end - eval_start) / 2
+        grid.append(ProjectionSlot(slot, estimated, series.at(midpoint)))
+    return grid
+
+
+def project_source(
+    grid: Sequence[ProjectionSlot],
+    *,
+    cop_at: Callable[[float], float] | None = None,
+    capacity_at: Callable[[float], float] | None = None,
+    fixed_cop: float | None = None,
+    fixed_capacity_kw: float | None = None,
+    operating_limit_c: float | None = None,
+    min_cop: float | None = None,
+    max_cop: float | None = None,
+) -> list[SourceSlotCost]:
+    """Project one source on the shared price/weather timeline."""
     if cop_at is None and fixed_cop is None:
         raise ValueError("build_source_forecast requires either cop_at or fixed_cop")
 
-    series = _SortedTemps.of(temps)
     out: list[SourceSlotCost] = []
-    for slot, estimated in tagged:
-        eval_start = max(slot.start, now)  # every slot here has end > now
-        midpoint = eval_start + (slot.end - eval_start) / 2
+    for point in grid:
+        slot, estimated = point.price, point.estimated
         if cop_at is not None:
-            temp = series.at(midpoint)
+            temp = point.temp_c
             if temp is None:
                 continue  # no weather forecast that far out for a curve source
             if operating_limit_c is not None and temp < operating_limit_c:
@@ -232,7 +278,6 @@ def build_source_forecast(
             )
         )
 
-    out.sort(key=lambda s: s.start)
     return out
 
 
@@ -258,6 +303,8 @@ def forecast_attr_list(slots: Sequence[SourceSlotCost]) -> list[dict]:
 def combined_slots(
     per_source: Mapping[str, Sequence[SourceSlotCost]],
     static_costs: Mapping[str, tuple[float | None, float]] | None = None,
+    *,
+    grid: Sequence[ProjectionSlot] = (),
 ) -> list[dict]:
     """Union per-source forecasts by exact ``(start, end)`` boundary.
 
@@ -277,19 +324,18 @@ def combined_slots(
     flat-priced one actually beat it all day. Same eligibility rule as a
     forecast source: a known cost and nonzero capacity.
 
-    ``partial`` flags a boundary where a source that *does* have forecast
-    slots elsewhere is missing here — e.g. a heat pump at a slot the weather
-    series can't reach, so its cost is unknown rather than high. ``cheapest``
-    is still computed from what is known; rendering that caveat is the card's
-    job.
+    A missing forecast for any dynamic source makes the slot partial, even
+    when the entire weather feed is missing. A known operating cutoff has
+    an explicit slot with a null cost and does not make the slot partial.
     """
-    by_key: dict[tuple[datetime, datetime], dict[str, SourceSlotCost]] = {}
+    estimates = {(p.price.start, p.price.end): p.estimated for p in grid}
+    by_key: dict[tuple[datetime, datetime], dict[str, SourceSlotCost]] = {
+        key: {} for key in estimates
+    }
     for slug, slots in per_source.items():
         for s in slots:
             by_key.setdefault((s.start, s.end), {})[slug] = s
 
-    # Only sources that actually produced slots can be "missing" from one.
-    expected = {slug for slug, slots in per_source.items() if slots}
     statics = dict(static_costs or {})
 
     result: list[dict] = []
@@ -316,8 +362,9 @@ def combined_slots(
                 "end": end.isoformat(),
                 "costs": costs,
                 "cheapest": cheapest,
-                "estimated": any(s.estimated for s in sources.values()),
-                "partial": bool(expected - set(sources)),
+                "estimated": estimates.get((start, end), False)
+                or any(s.estimated for s in sources.values()),
+                "partial": len(sources) < len(per_source),
             }
         )
     return result

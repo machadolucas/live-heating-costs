@@ -10,6 +10,7 @@ used by Load Scheduler's ``config_flow.py``.
 
 from __future__ import annotations
 
+import math
 from typing import Any
 
 import voluptuous as vol
@@ -144,7 +145,8 @@ def _validate_buy_price(hass: HomeAssistant, entity_id: str | None) -> str | Non
     if state is None:
         return None
     try:
-        float(state.state)
+        if not math.isfinite(float(state.state)):
+            return "buy_price_not_numeric"
     except (TypeError, ValueError):
         return "buy_price_not_numeric"
     return None

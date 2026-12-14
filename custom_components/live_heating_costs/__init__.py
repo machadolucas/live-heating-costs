@@ -9,13 +9,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import math
 import pathlib
 
 import voluptuous as vol
 from homeassistant.core import HomeAssistant, ServiceCall
 from homeassistant.exceptions import ServiceValidationError
 from homeassistant.helpers import config_validation as cv
-from homeassistant.util import dt as dt_util
 
 from . import history
 from .const import ATTR_ENERGY_KWH, ATTR_SOURCE, ATTR_UNITS, DOMAIN, PLATFORMS, SERVICE_LOG_WOOD
@@ -107,7 +107,11 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
         # Register the static route *first*: serving the card must never depend on
         # the cache-buster below. Computing the hash reads the file, and any
         # failure there must not leave the card unregistered (a silent 404).
-        await hass.http.async_register_static_paths([StaticPathConfig(_CARD_URL, str(path), True)])
+        if not hass.data.get(f"{DOMAIN}_card_route"):
+            await hass.http.async_register_static_paths(
+                [StaticPathConfig(_CARD_URL, str(path), True)]
+            )
+            hass.data[f"{DOMAIN}_card_route"] = True
         url = _CARD_URL
         try:
             version = await hass.async_add_executor_job(_card_version, path)
@@ -115,7 +119,12 @@ async def _async_register_frontend(hass: HomeAssistant) -> None:
         except Exception as err:  # noqa: BLE001 - cache-bust is best-effort
             _LOGGER.debug("Live Heating Costs card cache-buster skipped: %s", err)
         # Prefer the resource registry; fall back to extra-JS for YAML mode.
-        if not await _async_register_resource(hass, url):
+        try:
+            registered = await _async_register_resource(hass, url)
+        except Exception as err:
+            _LOGGER.warning("Card resource registration failed, using extra JS: %s", err)
+            registered = False
+        if not registered:
             from homeassistant.components.frontend import add_extra_js_url
 
             add_extra_js_url(hass, url)
@@ -131,9 +140,12 @@ def _exactly_one_energy_field(value: dict) -> dict:
 
 
 def _positive_float(value: object) -> float:
-    parsed = float(value)
-    if parsed <= 0:
-        raise vol.Invalid("must be > 0")
+    try:
+        parsed = float(value)
+    except (TypeError, ValueError, OverflowError) as err:
+        raise vol.Invalid("expected a positive number") from err
+    if isinstance(value, bool) or not math.isfinite(parsed) or parsed <= 0:
+        raise vol.Invalid("must be finite and > 0")
     return parsed
 
 
@@ -154,8 +166,8 @@ def _find_static_source(
 ) -> tuple[LiveHeatingCostsCoordinator, str, StaticSourceConfig] | None:
     """Locate a ``(coordinator, subentry_id, cfg)`` static source across all hubs.
 
-    Matches ``source_ref`` against either the subentry id or its title; with no
-    ``source_ref`` the first static source found (across every loaded hub) wins.
+    A single hub defaults to its first fuel source. Multiple hubs have no
+    deterministic default, and duplicate titles need an explicit source ID.
     """
     coordinators: set[LiveHeatingCostsCoordinator] = hass.data.get(f"{DOMAIN}_coordinators", set())
     candidates: list[tuple[LiveHeatingCostsCoordinator, str, StaticSourceConfig]] = [
@@ -165,13 +177,19 @@ def _find_static_source(
         if isinstance(cfg, StaticSourceConfig)
     ]
     if not source_ref:
+        if len({c for c, _, _ in candidates}) > 1:
+            raise ServiceValidationError("Specify a fuel source when multiple hubs are configured")
         return candidates[0] if candidates else None
+    matches = []
     for coordinator, sub_id, cfg in candidates:
-        subentry = coordinator.config_entry.subentries.get(sub_id)
-        title = subentry.title if subentry is not None else None
-        if source_ref in (sub_id, title):
+        if source_ref == sub_id:
             return coordinator, sub_id, cfg
-    return None
+        subentry = coordinator.config_entry.subentries.get(sub_id)
+        if subentry is not None and source_ref == subentry.title:
+            matches.append((coordinator, sub_id, cfg))
+    if len(matches) > 1:
+        raise ServiceValidationError("Ambiguous fuel source title, specify the subentry ID")
+    return matches[0] if matches else None
 
 
 async def _async_handle_log_wood(hass: HomeAssistant, call: ServiceCall) -> None:
@@ -186,20 +204,13 @@ async def _async_handle_log_wood(hass: HomeAssistant, call: ServiceCall) -> None
     else:
         kwh = float(call.data[ATTR_UNITS]) * cfg.energy_density_kwh_per_unit * cfg.efficiency
 
-    accum = coordinator.day_accum
-    accum.wood_kwh += kwh
-    accum.delivered_kwh += kwh
-    accum.per_source_kwh[subentry_id] = accum.per_source_kwh.get(subentry_id, 0.0) + kwh
-    coordinator.wood_log.append(
-        {
-            "ts": dt_util.utcnow().isoformat(),
-            "subentry_id": subentry_id,
-            "kwh": kwh,
-            "mode": "service",
-        }
-    )
-    coordinator.store.schedule_save(coordinator.store_snapshot())
-    coordinator.async_set_updated_data(coordinator.build_hub_data())
+    if not math.isfinite(kwh):
+        raise ServiceValidationError("Delivered heat must be finite")
+    if coordinator.shadow.has_heat_meter(subentry_id):
+        raise ServiceValidationError(
+            "Delivered heat is already counted by this source's heat meter"
+        )
+    coordinator.log_wood(subentry_id, kwh, "service")
 
 
 async def async_setup_entry(hass: HomeAssistant, entry: LiveHeatingCostsConfigEntry) -> bool:

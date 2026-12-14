@@ -62,6 +62,8 @@ class DailyRow:
     quality: bool
     backfilled: bool = False
     wood_estimated: bool = False
+    quality_reasons: tuple[str, ...] = ()
+    incomplete_sources: tuple[str, ...] = ()
 
     def to_dict(self) -> dict:
         """JSON-safe representation."""
@@ -74,6 +76,8 @@ class DailyRow:
             "quality": self.quality,
             "backfilled": self.backfilled,
             "wood_estimated": self.wood_estimated,
+            "quality_reasons": list(self.quality_reasons),
+            "incomplete_sources": list(self.incomplete_sources),
         }
 
     @classmethod
@@ -87,6 +91,8 @@ class DailyRow:
             quality=d["quality"],
             backfilled=d.get("backfilled", False),
             wood_estimated=d.get("wood_estimated", False),
+            quality_reasons=tuple(d.get("quality_reasons", ())),
+            incomplete_sources=tuple(d.get("incomplete_sources", ())),
         )
 
 
@@ -108,6 +114,7 @@ class UaState:
     rolling_mae_kwh: float | None = None
     last_predicted_kwh: float | None = None
     rows: tuple[DailyRow, ...] = ()
+    last_quality_date: str | None = None
 
     def to_dict(self) -> dict:
         return {
@@ -117,17 +124,21 @@ class UaState:
             "rolling_mae_kwh": self.rolling_mae_kwh,
             "last_predicted_kwh": self.last_predicted_kwh,
             "rows": [r.to_dict() for r in self.rows],
+            "last_quality_date": self.last_quality_date,
         }
 
     @classmethod
     def from_dict(cls, d: dict) -> UaState:
+        rows = tuple(DailyRow.from_dict(r) for r in d.get("rows", ()))
         return cls(
             seed=d["seed"],
             learned=d.get("learned"),
             sample_count=d.get("sample_count", 0),
             rolling_mae_kwh=d.get("rolling_mae_kwh"),
             last_predicted_kwh=d.get("last_predicted_kwh"),
-            rows=tuple(DailyRow.from_dict(r) for r in d.get("rows", ())),
+            rows=rows,
+            last_quality_date=d.get("last_quality_date")
+            or next((r.date for r in reversed(rows) if r.quality), None),
         )
 
 
@@ -140,6 +151,7 @@ def make_row(
     backfilled: bool = False,
     wood_estimated: bool = False,
     coverage: float = 1.0,
+    incomplete_sources: tuple[str, ...] = (),
 ) -> DailyRow:
     """Build a :class:`DailyRow`, applying the quality gate from ``const``.
 
@@ -153,18 +165,24 @@ def make_row(
     day would otherwise teach roughly twice the true UA.
     """
     lo, hi = UA_DELIVERED_RANGE_KWH
-    quality = (
-        degree_hours >= UA_MIN_DEGREE_HOURS
-        and lo <= delivered_kwh <= hi
-        and coverage >= UA_MIN_COVERAGE
-    )
+    reasons = []
+    if not degree_hours >= UA_MIN_DEGREE_HOURS:
+        reasons.append("insufficient_degree_hours")
+    if not lo <= delivered_kwh <= hi:
+        reasons.append("delivered_heat_out_of_range")
+    if not coverage >= UA_MIN_COVERAGE:
+        reasons.append("incomplete_temperature")
+    if incomplete_sources:
+        reasons.append("incomplete_heat")
     return DailyRow(
         date=date,
         degree_hours=degree_hours,
         delivered_kwh=delivered_kwh,
         electricity_kwh=electricity_kwh,
         wood_kwh=wood_kwh,
-        quality=quality,
+        quality=not reasons,
+        quality_reasons=tuple(reasons),
+        incomplete_sources=incomplete_sources,
         backfilled=backfilled,
         wood_estimated=wood_estimated,
     )
@@ -183,10 +201,8 @@ def ingest(state: UaState, row: DailyRow) -> UaState:
     ``delivered_kwh / degree_hours`` ratio (backfilled rows use a slower
     alpha so bulk-imported history can't dominate live learning) and are
     clamped to ``UA_LEARNED_CLAMP × seed`` so a bad day can't run away with
-    the model. Non-backfilled rows also update the shadow-accuracy
-    ``rolling_mae_kwh`` against whatever prediction :func:`note_prediction`
-    last stashed (regardless of that row's own quality gate — the prediction
-    was for the demand that *did* happen).
+    the model. Only new, quality live outcomes update the prediction error.
+    Comparing full demand against a partial heat subtotal biases that metric.
     """
     existing = next((r for r in state.rows if r.date == row.date), None)
     if existing is not None and row.backfilled:
@@ -199,6 +215,7 @@ def ingest(state: UaState, row: DailyRow) -> UaState:
 
     learned = state.learned
     sample_count = state.sample_count
+    last_quality_date = state.last_quality_date
     if row.quality and existing is None:
         ratio = row.delivered_kwh / row.degree_hours
         alpha = UA_EWMA_ALPHA_BACKFILL if row.backfilled else UA_EWMA_ALPHA_LIVE
@@ -206,14 +223,18 @@ def ingest(state: UaState, row: DailyRow) -> UaState:
         lo, hi = UA_LEARNED_CLAMP
         learned = _clamp(learned, lo * state.seed, hi * state.seed)
         sample_count += 1
+        last_quality_date = max(last_quality_date or "", row.date)
 
     rolling_mae = state.rolling_mae_kwh
     last_predicted = state.last_predicted_kwh
     if last_predicted is not None and not row.backfilled:
-        error = abs(last_predicted - row.delivered_kwh)
-        rolling_mae = (
-            error if rolling_mae is None else (1 - _MAE_ALPHA) * rolling_mae + _MAE_ALPHA * error
-        )
+        if row.quality and existing is None:
+            error = abs(last_predicted - row.delivered_kwh)
+            rolling_mae = (
+                error
+                if rolling_mae is None
+                else (1 - _MAE_ALPHA) * rolling_mae + _MAE_ALPHA * error
+            )
         last_predicted = None  # consumed by this outcome
 
     return replace(
@@ -221,6 +242,7 @@ def ingest(state: UaState, row: DailyRow) -> UaState:
         rows=tuple(rows),
         learned=learned,
         sample_count=sample_count,
+        last_quality_date=last_quality_date,
         rolling_mae_kwh=rolling_mae,
         last_predicted_kwh=last_predicted,
     )

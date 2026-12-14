@@ -18,6 +18,8 @@ import pytest
 from _live_heating_costs_unit.blend import (
     Sample,
     blend_cop,
+    heating_now,
+    interval_cop,
     is_active,
     is_producing_heat,
     window_cop,
@@ -300,3 +302,31 @@ def test_idle_segment_without_temperature_is_harmless():
     )
     wc = window_cop(samples, lambda t: 3.0, DEFAULT_STANDBY_W)
     assert wc.measured_cop == pytest.approx(3.0)
+
+
+def test_unobserved_activity_and_counter_jumps_do_not_imply_zero_cop():
+    samples = _series(1, power_w=None, energy_kwh=lambda i: 0.1 * i)
+    assert heating_now(None, None, 50) is None
+    assert window_cop(samples, lambda t: 3, 50).measured_cop is None
+    assert interval_cop(samples, lambda t: 3, 50, -20, 1, 6) is None
+    samples = _series(1, power_w=800, energy_kwh=lambda i: 10 * i)
+    assert window_cop(samples, lambda t: 3, 50, max_power_kw=20).measured_cop is None
+
+
+@pytest.mark.parametrize(
+    ("power", "action", "cop"),
+    [
+        (10, "heating", 0),
+        (500, "defrosting", 0),
+        (500, "idle", 0),
+        (500, "heating", 3),
+        (500, None, 3),
+    ],
+)
+def test_interval_heat_uses_the_leading_observation(power, action, cop):
+    samples = _series(1, power_w=power, hvac_action=action, energy_kwh=lambda i: i * 0.1)
+    assert interval_cop(samples, lambda t: 3, 50, -20, 1, 6) == cop
+    assert window_cop(samples, lambda t: 3, 50).measured_cop == pytest.approx(cop)
+    samples[-1] = Sample(T0 + timedelta(minutes=10), power, 0.2, 0, action)
+    assert window_cop(samples, lambda t: 3, 50).measured_cop is None
+    assert interval_cop(samples, lambda t: 3, 50, -20, 1, 6) is None

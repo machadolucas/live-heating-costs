@@ -44,7 +44,7 @@ class SourceSnapshot:
     modeled_cop: float | None = None
     measured_cop: float | None = None
     heating_fraction: float = 0.0
-    active: bool = False
+    active: bool | None = False
 
 
 def wood_cost_eur_per_kwh(

@@ -68,12 +68,36 @@ def test_chronological_feature_gate_and_missing_energy_not_zero_score():
 
 
 def test_serialization_and_retention_bounds():
-    state = record_prediction(record_feature(CalibrationState(), feature(T0)), prediction())
-    assert CalibrationState.from_dict(state.to_dict()) == state
+    observation = replace(feature(T0), events=("cold",))
+    state = record_prediction(record_feature(CalibrationState(), observation), prediction())
+    encoded = state.to_dict()
+    assert encoded["features"][0]["at"] == T0.isoformat()
+    assert encoded["features"][0]["events"] == ["cold"]
+    assert encoded["pending"][0]["issued_at"] == T0.isoformat()
+    assert encoded["pending"][0]["target_at"] == (T0 + timedelta(hours=1)).isoformat()
+    assert CalibrationState.from_dict(encoded) == state
+    encoded["features"][0]["events"].append("local edit")
+    assert observation.events == ("cold",)
     assert not prune(state, T0 + timedelta(days=91)).features
     assert not prune(state, T0 + timedelta(hours=4)).pending
     huge = {"features": [feature(T0).to_dict()] * (MAX_FEATURE_ROWS + 1)}
     assert len(CalibrationState.from_dict(huge).features) == MAX_FEATURE_ROWS
+
+
+def test_prune_preserves_inclusive_boundaries_and_reuses_current_rows():
+    cutoff = T0 - timedelta(days=90)
+    old = feature(cutoff - timedelta(minutes=5))
+    features = (feature(cutoff), feature(T0))
+    future = feature(T0 + timedelta(minutes=5))
+    expired = prediction(T0 - timedelta(hours=3, minutes=5))
+    still_pending = prediction(T0 - timedelta(hours=3))
+    not_issued = prediction(T0 + timedelta(minutes=5))
+    state = CalibrationState((old, *features, future), (expired, still_pending, not_issued))
+
+    kept = prune(state, T0)
+    assert kept.features == features
+    assert kept.pending == (still_pending,)
+    assert prune(kept, T0) is kept
 
 
 def evidence(

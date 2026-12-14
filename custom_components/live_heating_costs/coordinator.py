@@ -81,6 +81,7 @@ from .const import (
     SOURCE_TYPE_STATIC,
     SUBENTRY_TYPE_SOURCE,
     TEMP_MEAN_WINDOW_H,
+    UA_MIN_COVERAGE,
     WEATHER_CACHE_MIN,
 )
 from .cost_engine import Allocation, SourceSnapshot, electric_cost, merit_order, rank
@@ -99,7 +100,7 @@ from .ua_learner import UaState
 _LOGGER = logging.getLogger(__name__)
 
 # Debounce window for state-change-triggered recomputes: several watched
-# entities (buy price, per-source power/energy, climate) tend to update within
+# entities (buy price, pump activity, temperature) tend to update within
 # the same second, so a short collapse avoids redundant snapshot rebuilds.
 _RECOMPUTE_DEBOUNCE_S = 2.0
 
@@ -260,7 +261,8 @@ def _float_state(hass: HomeAssistant, entity_id: str | None) -> float | None:
     if state is None or state.state in (STATE_UNAVAILABLE, STATE_UNKNOWN, ""):
         return None
     try:
-        return float(state.state)
+        value = float(state.state)
+        return value if math.isfinite(value) else None
     except (TypeError, ValueError):
         return None
 
@@ -335,6 +337,7 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         self._weather_cache_at: datetime | None = None
 
         self._debounce_unsub: Callable[[], None] | None = None
+        self._activity_sources: dict[str, list[str]] = {}
         self._forecast_dirty = True  # force a first build on setup
         # Rebuilds are serialized: two overlapping ones could finish out of
         # order and publish the older prices last. ``_forecast_queued``
@@ -361,7 +364,9 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
     async def async_load_runtime(self) -> None:
         """Restore UA state / day accumulator / wood log from the Store."""
         data = await self.store.async_load()
-        self.shadow.restore(data.get("shadow", {}))
+        if data.get("shadow"):
+            # No listeners or entities can see the model during initial load.
+            await self.hass.async_add_executor_job(self.shadow.restore, data["shadow"])
         ua_raw = data.get("ua")
         self.ua_state = (
             replace(UaState.from_dict(ua_raw), seed=self._ua_seed_kw_per_c)
@@ -374,8 +379,15 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
             if accum_raw
             else DayAccum(date=dt_util.now().date().isoformat())
         )
-        self.wood_log = list(data.get("wood_log", []))
-        self.fuel_price_overrides = dict(data.get("fuel_price_overrides", {}))
+        self.wood_log = list(data.get("wood_log", [])[-500:])
+        self.fuel_price_overrides = {
+            sid: price
+            for sid, price in data.get("fuel_price_overrides", {}).items()
+            if isinstance(self.sources.get(sid), StaticSourceConfig)
+            and isinstance(price, (float, int))
+            and math.isfinite(price)
+            and price > 0
+        }
         self.last_event_ts = {}
         for sub_id, iso in data.get("last_event_ts", {}).items():
             parsed = dt_util.parse_datetime(iso)
@@ -392,7 +404,7 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
             "shadow": self.shadow.to_dict(),
             "ua": self.ua_state.to_dict(),
             "day_accum": self.day_accum.to_dict(),
-            "wood_log": self.wood_log[-500:],
+            "wood_log": [dict(row) for row in self.wood_log[-500:]],
             "fuel_price_overrides": dict(self.fuel_price_overrides),
             "last_event_ts": {k: v.isoformat() for k, v in self.last_event_ts.items()},
             "backfill_done": self.backfill_done,
@@ -401,7 +413,14 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
     @callback
     def async_setup_listeners(self) -> None:
         """Wire the sampling tick, forecast rebuild, daily capture and state watchers."""
-        watched: set[str] = set(self.shadow.watched)
+        # Meter deltas, indoor temperatures and ventilation are consumed only
+        # by the minute sampler. Rebuilding every entity for each new counter
+        # or fan reading publishes the same data over and over.
+        watched: set[str] = set()
+        if self._demand_mode == DEMAND_MODE_EXTERNAL and self._demand_entity:
+            watched.add(self._demand_entity)
+        for entity in self.shadow.allocation_entities:
+            watched.add(entity)
         event_mode_entities: set[str] = set()
         # The weather entity is watched too: while the outdoor sensor is down
         # it *is* the temperature source, so its updates must drive a recompute.
@@ -411,16 +430,22 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         for entity in (self._day_ahead_entity, self._forecast_price_entity):
             if entity:
                 watched.add(entity)
-        for cfg in self.sources.values():
+        for sid, cfg in self.sources.items():
             if isinstance(cfg, CurveSourceConfig):
-                for entity in (cfg.power_entity, cfg.energy_entity, cfg.climate_entity):
+                for entity in (cfg.pump_temp_entity, cfg.temp_entity_override):
                     if entity:
                         watched.add(entity)
+                for entity in (cfg.power_entity, cfg.climate_entity):
+                    if entity:
+                        self._activity_sources.setdefault(entity, []).append(sid)
             elif isinstance(cfg, StaticSourceConfig) and cfg.activity.entity:
                 watched.add(cfg.activity.entity)
                 if cfg.activity.mode == ACTIVITY_MODE_EVENT:
                     event_mode_entities.add(cfg.activity.entity)
 
+        for entity in watched:
+            self._activity_sources.pop(entity, None)
+        watched.update(self._activity_sources)
         if watched:
             self.config_entry.async_on_unload(
                 async_track_state_change_event(
@@ -500,7 +525,8 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         if value is None or not isinstance(unit, str) or unit == target:
             return value
         try:
-            return converter.convert(value, unit, target)
+            converted = converter.convert(value, unit, target)
+            return converted if math.isfinite(converted) else None
         except HomeAssistantError:
             return value
 
@@ -509,6 +535,15 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
 
     def _power_w(self, entity_id: str | None) -> float | None:
         return self._converted(entity_id, PowerConverter, UnitOfPower.WATT)
+
+    def _pump_activity(self, cfg: CurveSourceConfig) -> tuple[str | None, float | None]:
+        state = self.hass.states.get(cfg.climate_entity) if cfg.climate_entity else None
+        action = None
+        if state and state.state not in (STATE_UNKNOWN, STATE_UNAVAILABLE):
+            action = state.attributes.get("hvac_action")
+            if not action and state.state in ("off", "cool", "dry", "fan_only"):
+                action = state.state
+        return action, self._power_w(cfg.power_entity)
 
     def _buy_eur_per_kwh(self) -> float | None:
         """The live buy price scaled to EUR/kWh by the entity's unit.
@@ -583,7 +618,13 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         modeled_cop = cfg.cop_curve.value_at(temp)
         capacity_kw = cfg.capacity_curve.value_at(temp)
         samples = self._recent_samples(subentry_id, cfg.blend_window_min)
-        wc = blend.window_cop(samples, cfg.cop_curve.value_at, cfg.standby_w)
+        mapping = self.shadow.config.get("sources", {}).get(subentry_id, {})
+        wc = blend.window_cop(
+            samples,
+            cfg.cop_curve.value_at,
+            cfg.standby_w,
+            max_power_kw=mapping.get("max_electric_kw", 20),
+        )
         cop = blend.blend_cop(
             modeled_cop, wc.measured_cop, wc.heating_fraction, cfg.min_cop, cfg.max_cop
         )
@@ -659,11 +700,11 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
     def _compute_demand_kw(self, ua_effective: float, temp_mean: float | None) -> float | None:
         if self._demand_mode == DEMAND_MODE_EXTERNAL:
             value = self._float(self._demand_entity)
-            if value is None:
+            if value is None or value < 0:
                 return None
             if self._demand_unit == DEMAND_UNIT_KWH_PER_DAY:
                 return value / 24.0
-            return value
+            return self._converted(self._demand_entity, PowerConverter, UnitOfPower.KILO_WATT)
         if temp_mean is None:
             return None
         return demand.instant_demand_kw(ua_effective, temp_mean, self._base_temp)
@@ -675,9 +716,12 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
     def _snapshot_static(self, subentry_id: str, cfg: StaticSourceConfig) -> SourceSnapshot:
         cost = cfg.cost_eur_per_kwh(self.fuel_price_overrides.get(subentry_id))
         active = False
-        if cfg.activity.mode == ACTIVITY_MODE_DURATION and cfg.activity.entity:
+        if (
+            cfg.activity.mode in (ACTIVITY_MODE_DURATION, ACTIVITY_MODE_EVENT)
+            and cfg.activity.entity
+        ):
             state = self.hass.states.get(cfg.activity.entity)
-            active = state is not None and state.state == "on"
+            active = state.state == "on" if state and state.state in ("on", "off") else None
         return SourceSnapshot(
             subentry_id=subentry_id,
             name=cfg.name,
@@ -705,7 +749,11 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
 
     def _snapshot_curve(self, subentry_id: str, cfg: CurveSourceConfig) -> SourceSnapshot:
         ev = self._eval_curve(subentry_id, cfg)
+        action, power = self._pump_activity(cfg)
+        active = blend.heating_now(action, power, cfg.standby_w)
         self.source_meta[subentry_id] = {
+            "hvac_action": action,
+            "power_w": power,
             "temp_source": ev.temp_source,
             "temp_used_c": ev.temp,
             "modeled_cop": ev.modeled_cop,
@@ -724,6 +772,7 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
                 cost_eur_per_kwh=None,
                 available=False,
                 unavailable_reason=ev.reason,
+                active=active,
             )
         cost = electric_cost(self._buy, ev.cop)
         return SourceSnapshot(
@@ -738,10 +787,10 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
             modeled_cop=ev.modeled_cop,
             measured_cop=ev.measured_cop,
             heating_fraction=ev.heating_fraction,
+            active=active,
         )
 
-    def build_hub_data(self) -> HubData:
-        """Compute the full published snapshot from current entity states."""
+    def _snapshots(self) -> dict[str, SourceSnapshot]:
         self._buy = self._buy_eur_per_kwh()
         snapshots: dict[str, SourceSnapshot] = {}
         for subentry_id, cfg in self.sources.items():
@@ -752,14 +801,20 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
             else:
                 snapshots[subentry_id] = self._snapshot_curve(subentry_id, cfg)
 
+        return snapshots
+
+    def build_hub_data(self, snapshots: dict[str, SourceSnapshot] | None = None) -> HubData:
+        """Allocate once, after sampling has settled the current model's eligibility."""
+        if snapshots is None:
+            snapshots = self._snapshots()
+            if self.shadow.result.get("active"):
+                self.shadow.refresh_allocations(snapshots, dt_util.utcnow())
         ranked, excluded = rank(list(snapshots.values()))
         cheapest = next((s for s in ranked if s.capacity_kw > 0), None)
 
         temp_24h_mean = self._temp_24h_mean()
         ua_effective = ua_learner.effective_ua(self.ua_state)
         demand_kw = self._compute_demand_kw(ua_effective, temp_24h_mean)
-        if self.shadow.result.get("active"):
-            self.shadow.refresh_allocations(snapshots, dt_util.utcnow())
         advanced = self.shadow.result if self._demand_mode == DEMAND_MODE_INTERNAL else {}
         if advanced.get("active"):
             demand_kw = advanced["total_allocation"]["total_kw"]
@@ -768,8 +823,6 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         else:
             allocations, demand_covered, blended_cost = merit_order(demand_kw, ranked)
             if advanced.get("active"):
-                from .cost_engine import Allocation
-
                 amounts = {}
                 for row in advanced["total_allocation"]["allocations"]:
                     amounts[row["source_id"]] = amounts.get(row["source_id"], 0) + row["kw"]
@@ -828,8 +881,8 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
     ) -> None:
         """Fold a cumulative counter reading into the day accumulator.
 
-        ``cop`` converts the electricity delta into delivered heat (blended
-        COP for curve sources, the fixed COP for dynamic_fixed ones); with an
+        ``cop`` converts the electricity delta into delivered heat (the interval
+        estimate for a pump, the fixed COP for other electric sources). With an
         unknown COP the electricity still counts but no heat is credited.
         ``rebaseline`` stores the reading without crediting the delta — used
         after a sampling gap, whose energy was spent while no degree-hours
@@ -843,8 +896,8 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         if last is None or rebaseline:
             return
         delta_e = energy_kwh - last
-        if delta_e <= 0:
-            return  # counter reset or no movement — nothing to fold in
+        if delta_e < 0:
+            return  # a stationary counter is valid coverage, a reset is not
         # A physical upper bound catches plausible-looking reset artifacts before
         # they reach the daily learner. Per-source settings may tighten the bound.
         max_kw = (
@@ -858,6 +911,9 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         if delta_e > max_kw * max(elapsed, 0) / 3600 * 1.05:
             return
         self.day_accum.electricity_kwh += delta_e
+        if cop is not None or delta_e == 0:
+            covered = self.day_accum.heat_covered_s
+            covered[subentry_id] = covered.get(subentry_id, 0) + max(0, elapsed)
         if cop is not None and cop > 0:
             delivered = delta_e * cop
             self.day_accum.delivered_kwh += delivered
@@ -962,11 +1018,15 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         if self._demand_mode != DEMAND_MODE_INTERNAL or not self._ua_learning:
             return
         coverage = accum.coverage()
-        if self.shadow.config:
-            length = history.local_day_length_s(accum.date)
-            coverage = min(
-                [coverage, *(accum.heat_covered_s.get(sid, 0) / length for sid in self.sources)]
-            )
+        # A profile requires every heat input. Legacy hubs track just the
+        # configured electrical meters, starting on their first new tick.
+        required = self.sources if self.shadow.config else accum.heat_covered_s
+        minimum = UA_MIN_COVERAGE * history.local_day_length_s(accum.date)
+        incomplete = tuple(
+            self.sources[sid].name
+            for sid in required
+            if sid in self.sources and accum.heat_covered_s.get(sid, 0) < minimum
+        )
         row = ua_learner.make_row(
             date=accum.date,
             degree_hours=accum.degree_hours,
@@ -974,6 +1034,7 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
             electricity_kwh=accum.electricity_kwh,
             wood_kwh=accum.wood_kwh,
             coverage=coverage,
+            incomplete_sources=incomplete,
         )
         # Predict *before* ingesting: scoring the model after it has already
         # learned from this very day would be an in-sample (flattering) MAE.
@@ -1009,70 +1070,76 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         for subentry_id, cfg in self.sources.items():
             if not isinstance(cfg, CurveSourceConfig):
                 continue
-            hvac_action = None
-            if cfg.climate_entity:
-                state = self.hass.states.get(cfg.climate_entity)
-                if state is not None:
-                    hvac_action = state.attributes.get("hvac_action")
-            dq = self._samples.setdefault(subentry_id, deque(maxlen=cfg.blend_window_min + 5))
+            hvac_action, power = self._pump_activity(cfg)
+            dq = self._samples[subentry_id]
             dq.append(
                 Sample(
                     ts=now,
-                    power_w=self._power_w(cfg.power_entity),
+                    power_w=power,
                     energy_kwh=self._energy_kwh(cfg.energy_entity),
                     temp_c=self._resolve_temp(cfg)[0],
                     hvac_action=hvac_action,
                 )
             )
 
-        # One evaluation per tick: the snapshot's blended COP (computed with
-        # the sample just appended) is also what converts this tick's energy
-        # delta into delivered heat.
-        data = self.build_hub_data()
-        self.shadow.sample(now, data.snapshots, data.ua_effective, hub_temp)
-        for subentry_id, cfg in self.sources.items():
-            mapping = self.shadow.config.get("sources", {}).get(subentry_id, {})
-            if mapping.get("energy_entities"):
-                row = self.shadow.result.get("sources", {}).get(subentry_id, {})
-                electric = row.get("electric_kwh")
-                snap = data.snapshots.get(subentry_id)
-                if electric is not None and snap and snap.cop is not None:
-                    accum.electricity_kwh += electric
-                    delivered = electric * snap.cop
+        # Compute the snapshots once, then use this tick's model eligibility.
+        snapshots = self._snapshots()
+        previous_shadow_tick = self.shadow.last_tick
+        self.shadow.sample(now, snapshots, ua_learner.effective_ua(self.ua_state), hub_temp)
+        data = self.build_hub_data(snapshots)
+        for sid, cfg in self.sources.items():
+            if self.shadow.config:
+                # The energy subtotal must use the very same intervals and
+                # heat measurements that passed the coverage checks.
+                row = self.shadow.result["sources"][sid]
+                if row["electric_kwh"] is not None:
+                    accum.electricity_kwh += row["electric_kwh"]
+                fuel = isinstance(cfg, StaticSourceConfig)
+                if fuel and not self.shadow.has_heat_meter(sid):
+                    self._accumulate_static_duration(sid, cfg)
+                if (
+                    row["heat_kw"] is not None
+                    and not row["reasons"]
+                    and not rebaseline
+                    and previous_shadow_tick == last_tick
+                ):
+                    elapsed = max(0, (now - last_tick).total_seconds())
+                    delivered = row["heat_kw"] * elapsed / 3600
+                    accum.heat_covered_s[sid] = accum.heat_covered_s.get(sid, 0) + elapsed
                     accum.delivered_kwh += delivered
-                    accum.per_source_kwh[subentry_id] = (
-                        accum.per_source_kwh.get(subentry_id, 0) + delivered
-                    )
+                    accum.per_source_kwh[sid] = accum.per_source_kwh.get(sid, 0.0) + delivered
+                    if fuel:
+                        accum.wood_kwh += delivered
                 continue
-            if isinstance(cfg, CurveSourceConfig):
-                snap = data.snapshots.get(subentry_id)
+            if isinstance(cfg, StaticSourceConfig):
+                self._accumulate_static_duration(sid, cfg)
+            elif cfg.energy_entity:
+                accum.heat_covered_s.setdefault(sid, 0.0)
+                if sid in self.shadow.conflicting_sources:
+                    continue
+                snap = snapshots[sid]
+                cop = snap.cop
+                if isinstance(cfg, CurveSourceConfig):
+                    samples = self._samples[sid]
+                    # Attribute energy to the leading sample just like window_cop.
+                    cop = blend.interval_cop(
+                        samples,
+                        cfg.cop_curve.value_at,
+                        cfg.standby_w,
+                        cfg.operating_limit_c,
+                        cfg.min_cop,
+                        cfg.max_cop,
+                    )
                 self._accumulate_metered_energy(
-                    subentry_id,
+                    sid,
                     self._energy_kwh(cfg.energy_entity),
-                    snap.cop if snap is not None else None,
+                    cop,
                     rebaseline=rebaseline,
                 )
-            elif isinstance(cfg, DynamicFixedConfig):
-                if cfg.energy_entity:
-                    self._accumulate_metered_energy(
-                        subentry_id,
-                        self._energy_kwh(cfg.energy_entity),
-                        cfg.cop,
-                        rebaseline=rebaseline,
-                    )
-            elif isinstance(cfg, StaticSourceConfig):
-                self._accumulate_static_duration(subentry_id, cfg)
-        if self.shadow.config and last_tick is not None and not rebaseline:
-            elapsed = max(0, (now - last_tick).total_seconds())
-            for sid, row in self.shadow.result.get("sources", {}).items():
-                if row.get("heat_kw") is not None and not row.get("reasons"):
-                    accum.heat_covered_s[sid] = accum.heat_covered_s.get(sid, 0) + elapsed
         accum.last_tick_utc = now
 
         self.store.schedule_save(self.store_snapshot(), SAVE_DELAY_TICK_S)
-        self.async_set_updated_data(
-            self.build_hub_data() if self.shadow.result.get("active") else data
-        )
+        self.async_set_updated_data(data)
 
     # ------------------------------------------------------------------ #
     # State-change-driven recompute (debounced) + wood event accounting
@@ -1081,7 +1148,21 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
     @callback
     def _handle_state_change(self, event: Event[EventStateChangedData]) -> None:
         entity_id = event.data.get("entity_id")
+        if self.data and entity_id in self._activity_sources:
+            # Only a change of activity affects the live view. Ordinary power
+            # fluctuations are still sampled for the COP window every minute.
+            for sid in self._activity_sources[entity_id]:
+                cfg = self.sources[sid]
+                action, power = self._pump_activity(cfg)
+                if self.source_meta[sid]["hvac_action"] != action or self.data.snapshots[
+                    sid
+                ].active != blend.heating_now(action, power, cfg.standby_w):
+                    break
+            else:
+                return
         if entity_id in (self._day_ahead_entity, self._forecast_price_entity):
+            self._forecast_dirty = True
+        if entity_id == self._weather_entity and not self._weather_cache:
             self._forecast_dirty = True
         # A throttle, not a sliding debounce: re-arming the timer on every
         # event would let a 1 Hz power sensor postpone the recompute forever.
@@ -1105,42 +1186,47 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         entity_id = event.data.get("entity_id")
         new_state = event.data.get("new_state")
         old_state = event.data.get("old_state")
-        if new_state is None or new_state.state != "on":
-            return
-        if old_state is not None and old_state.state == "on":
-            return  # not an off->on transition
-
-        subentry_id = next(
-            (
-                sid
-                for sid, cfg in self.sources.items()
-                if isinstance(cfg, StaticSourceConfig) and cfg.activity.entity == entity_id
-            ),
-            None,
-        )
-        if subentry_id is None:
-            return
-        cfg = self.sources[subentry_id]
-        assert isinstance(cfg, StaticSourceConfig)
-        if cfg.activity.mode != ACTIVITY_MODE_EVENT:
+        # Restore/reconnect transitions to on are not new burns.
+        if (
+            old_state is None
+            or old_state.state != "off"
+            or new_state is None
+            or new_state.state != "on"
+        ):
             return
 
         now = dt_util.utcnow()
-        last = self.last_event_ts.get(subentry_id)
-        debounce_s = cfg.activity.event_debounce_hours * 3600.0
-        if last is not None and (now - last).total_seconds() < debounce_s:
-            return
+        for sid, cfg in self.sources.items():
+            if not isinstance(cfg, StaticSourceConfig):
+                continue
+            act = cfg.activity
+            if act.mode != ACTIVITY_MODE_EVENT or act.entity != entity_id:
+                continue
+            last = self.last_event_ts.get(sid)
+            if last is not None and (now - last).total_seconds() < act.event_debounce_hours * 3600:
+                continue
+            self.last_event_ts[sid] = now
+            self.log_wood(sid, act.energy_per_event_kwh, "event")
 
-        self.last_event_ts[subentry_id] = now
-        kwh = cfg.activity.energy_per_event_kwh or 0.0
-        self.day_accum.wood_kwh += kwh
-        self.day_accum.delivered_kwh += kwh
-        self.day_accum.per_source_kwh[subentry_id] = (
-            self.day_accum.per_source_kwh.get(subentry_id, 0.0) + kwh
-        )
+    @callback
+    def log_wood(self, subentry_id: str, kwh: float, mode: str) -> None:
+        """Assign manual and detected burns to the correct local day, even before its first tick."""
+        self._maybe_roll_day()
+        accum = self.day_accum
+        # A configured heat meter is the sole energy source in that case.
+        if not self.shadow.has_heat_meter(subentry_id):
+            accum.wood_kwh += kwh
+            accum.delivered_kwh += kwh
+            accum.per_source_kwh[subentry_id] = accum.per_source_kwh.get(subentry_id, 0) + kwh
         self.wood_log.append(
-            {"ts": now.isoformat(), "subentry_id": subentry_id, "kwh": kwh, "mode": "event"}
+            {
+                "ts": dt_util.utcnow().isoformat(),
+                "subentry_id": subentry_id,
+                "kwh": kwh,
+                "mode": mode,
+            }
         )
+        del self.wood_log[:-500]
         self.store.schedule_save(self.store_snapshot())
         self.async_set_updated_data(self.build_hub_data())
 
@@ -1172,31 +1258,31 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         ):
             return self._weather_cache
         try:
-            response = await self.hass.services.async_call(
-                "weather",
-                "get_forecasts",
-                {"type": "hourly"},
-                target={"entity_id": self._weather_entity},
-                blocking=True,
-                return_response=True,
-            )
+            async with asyncio.timeout(10):
+                response = await self.hass.services.async_call(
+                    "weather",
+                    "get_forecasts",
+                    {"type": "hourly"},
+                    target={"entity_id": self._weather_entity},
+                    blocking=True,
+                    return_response=True,
+                )
             raw = response[self._weather_entity]["forecast"]
             # Forecast items are in the weather entity's own unit (°F on an
             # imperial instance), named by its ``temperature_unit`` attribute.
             unit = self._weather_temp_unit()
             points: list[TempPoint] = []
             for item in raw:
-                ts = datetime.fromisoformat(item["datetime"])
-                if ts.tzinfo is None:
-                    raise ValueError(
-                        f"weather forecast datetime is not tz-aware: {item['datetime']!r}"
-                    )
-                raw_temp = item.get("temperature")
-                if raw_temp is None or isinstance(raw_temp, bool):
-                    continue
                 try:
+                    ts = datetime.fromisoformat(item["datetime"])
+                    if ts.tzinfo is None:
+                        continue
+                    ts = dt_util.as_utc(ts)
+                    raw_temp = item.get("temperature")
+                    if raw_temp is None or isinstance(raw_temp, bool):
+                        continue
                     temp_c = temp_source.to_celsius(float(raw_temp), unit)
-                except (TypeError, ValueError):
+                except (KeyError, TypeError, ValueError, OverflowError):
                     continue
                 # One NaN or sentinel point would otherwise be interpolated
                 # into every slot around it.
@@ -1204,12 +1290,13 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
                     continue
                 if not temp_source.is_plausible(temp_c):
                     continue
-                points.append(TempPoint(ts=dt_util.as_utc(ts), temp_c=temp_c))
+                points.append(TempPoint(ts=ts, temp_c=temp_c))
         except Exception as err:  # noqa: BLE001 - weather forecast is best-effort
             _LOGGER.debug("Weather forecast unavailable: %s", err)
-            return self._weather_cache or []
-        self._weather_cache = points
-        self._weather_cache_at = now
+            # At this point any cached forecast has already expired.
+            points = []
+        self._weather_cache = points or None
+        self._weather_cache_at = now if points else None
         return points
 
     @callback
@@ -1250,20 +1337,15 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
         # from now on instead of dropping out of the leading slots.
         temps = forecast_mod.anchor_temps(temps, now, self._hub_temp_c())
 
+        grid = forecast_mod.forecast_grid(price_slots, est_slots, temps, now, FORECAST_HORIZON_H)
         forecast: dict[str, list[SourceSlotCost]] = {}
         static_costs: dict[str, tuple[float | None, float]] = {}
         for subentry_id, cfg in self.sources.items():
             if isinstance(cfg, CurveSourceConfig):
-                forecast[subentry_id] = forecast_mod.build_source_forecast(
-                    price_slots,
-                    est_slots,
-                    temps,
-                    now,
-                    FORECAST_HORIZON_H,
+                forecast[subentry_id] = forecast_mod.project_source(
+                    grid,
                     cop_at=cfg.cop_curve.value_at,
                     capacity_at=cfg.capacity_curve.value_at,
-                    fixed_cop=None,
-                    fixed_capacity_kw=None,
                     operating_limit_c=cfg.operating_limit_c,
                     # Same clamp the live blend applies, so a forecast slot
                     # can't price the pump at a COP the live cost never would.
@@ -1271,17 +1353,10 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
                     max_cop=cfg.max_cop,
                 )
             elif isinstance(cfg, DynamicFixedConfig):
-                forecast[subentry_id] = forecast_mod.build_source_forecast(
-                    price_slots,
-                    est_slots,
-                    temps,
-                    now,
-                    FORECAST_HORIZON_H,
-                    cop_at=None,
-                    capacity_at=None,
+                forecast[subentry_id] = forecast_mod.project_source(
+                    grid,
                     fixed_cop=cfg.cop,
                     fixed_capacity_kw=cfg.capacity_kw,
-                    operating_limit_c=None,
                 )
             elif isinstance(cfg, StaticSourceConfig):
                 # Constant cost, no weather/price dependence -> no per-slot
@@ -1294,7 +1369,9 @@ class LiveHeatingCostsCoordinator(DataUpdateCoordinator[HubData]):
                 )
 
         self.forecast = forecast
-        self.forecast_combined = forecast_mod.combined_slots(forecast, static_costs=static_costs)
+        self.forecast_combined = forecast_mod.combined_slots(
+            forecast, static_costs=static_costs, grid=grid
+        )
         self.forecast_updated = now
         self.async_set_updated_data(self.build_hub_data())
 

@@ -100,8 +100,10 @@ def allocate(
             if additional
             else s.capacity_kw
         )
-        if additional and s.response_minutes > 0:
-            capacity[s.source_id] = 0
+        if s.response_minutes > 0:
+            # Fabric heat is already committed in the total target. It
+            # cannot supply additional short-horizon delivery on demand.
+            capacity[s.source_id] = 0 if additional else min(s.capacity_kw, s.current_kw or 0)
     remaining_local = local_remaining
     remaining_open = max(0.0, total_kw - local_remaining)
     allocations = []
